@@ -2,7 +2,7 @@
 
 import http.client
 import os
-import re
+import secrets
 import signal
 import subprocess
 import time
@@ -12,9 +12,11 @@ from pathlib import Path
 from .allowlist import BLOCKED_HEADER, ENV_VARIABLE
 from .errors import SandboxError
 from .net import port_open
+from .token_addon import ENV_VARIABLE as TOKEN_VARIABLE
 
 STREAM_ADDON = Path(__file__).resolve().with_name("stream_addon.py")
 ALLOW_ADDON = Path(__file__).resolve().with_name("allowlist.py")
+TOKEN_ADDON = Path(__file__).resolve().with_name("token_addon.py")
 
 
 class Proxy:
@@ -26,6 +28,7 @@ class Proxy:
         self.web = web
         self.port = port
         self.web_port = web_port
+        self.web_token = secrets.token_hex(16)  # new for every run
         self.reverse = reverse
         self.log_file = log_file
         self.flow_file = flow_file
@@ -57,6 +60,7 @@ class Proxy:
             command += ["-s", str(ALLOW_ADDON), "--set", "rawtcp=false"]
         if self.web:
             command += [
+                "-s", str(TOKEN_ADDON),
                 "--set", "web_host=127.0.0.1",
                 "--set", f"web_port={self.web_port}",
                 "--set", "web_open_browser=false",
@@ -86,12 +90,13 @@ class Proxy:
         env.pop(ENV_VARIABLE, None)
         if self.allow_file:
             env[ENV_VARIABLE] = str(self.allow_file)
+        env.pop(TOKEN_VARIABLE, None)
+        if self.web:
+            env[TOKEN_VARIABLE] = self.web_token
         return env
 
     def web_url(self):
-        # Newer mitmweb versions log a URL that includes the access token
-        match = re.search(rf"https?://\S*:{self.web_port}/\S*", self._log_text())
-        return match.group() if match else f"http://127.0.0.1:{self.web_port}/"
+        return f"http://127.0.0.1:{self.web_port}/?token={self.web_token}"
 
     def _blocks_unlisted(self):
         """mitmproxy keeps running if an addon fails to load, so check it works."""
