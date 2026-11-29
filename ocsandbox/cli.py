@@ -9,7 +9,10 @@ import sys
 import tempfile
 from pathlib import Path
 
+from .allowlist import load_rules, server_allowed
 from .bridge import start_host_bridge
+from .capture import Capture, check_capture_requirements, write_resolv_conf
+from .config import split_url, warn
 from .configsync import sync_config
 from .datadir import DataDir, resolve_project
 from .errors import SandboxError
@@ -38,8 +41,11 @@ def parse_args(argv=None):
     ui.add_argument("--no-ui", dest="ui", action="store_const", const="none",
                     help="run mitmdump: log and flow file only")
     parser.add_argument("--network", action="store_true",
-                        help="use the host network (programs may ignore the proxy "
-                             "environment variables)")
+                        help="allow direct internet and LAN access, and record all "
+                             "of it in a pcap file (needs pasta)")
+    parser.add_argument("--allow", metavar="FILE",
+                        help="block everything except the URLs listed in FILE "
+                             "(not with --network)")
     parser.add_argument("--port", type=port_number, default=8085,
                         help="forward proxy port (default: %(default)s)")
     parser.add_argument("--web-port", type=port_number, default=8081,
@@ -60,6 +66,11 @@ def check_requirements(args):
         raise SandboxError(f"opencode not found or not executable: {HOST_OPENCODE}")
     if not os.environ.get("XDG_RUNTIME_DIR"):
         raise SandboxError("XDG_RUNTIME_DIR is not set")
+    if args.network and args.allow:
+        raise SandboxError("--allow cannot be used with --network: direct traffic "
+                           "cannot be filtered by URL")
+    if args.network:
+        check_capture_requirements()
     if args.bluetooth and not Path(BLUETOOTH_SOCKET).is_socket():
         raise SandboxError(f"system D-Bus socket not found at {BLUETOOTH_SOCKET}")
 
@@ -84,12 +95,44 @@ def resolve_extra_config(args):
     return config
 
 
-def print_summary(proxy, data):
+def resolve_allow_file(args, project, data):
+    """Return (the --allow file, its rules), or (None, None)."""
+    if not args.allow:
+        return None, None
+    path = Path(args.allow).resolve()
+    for writable in (project, data.home.resolve()):
+        if path == writable or writable in path.parents:
+            raise SandboxError(f"the allow list '{path}' is inside '{writable}', "
+                               "where the sandbox could change it")
+    try:
+        rules = load_rules(path)
+    except (OSError, ValueError) as error:
+        raise SandboxError(f"cannot read allow list {path}: {error}") from error
+    return path, rules
+
+
+def warn_about_blocked_providers(rules, reverse):
+    if not rules:
+        warn("the allow list is empty: everything will be blocked")
+    for origin in reverse:
+        parts = split_url(origin)
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+        if not server_allowed(rules, parts.hostname, port):
+            warn(f"provider server {origin} is not in the allow list "
+                 "and will be blocked")
+
+
+def print_summary(proxy, data, capture):
     print(f"\nProxy:  {proxy.program} on 127.0.0.1:{proxy.port}")
     if proxy.web:
         print(f"Web UI: {proxy.web_url()}")
     print(f"Data:   {data.root}")
-    print(f"Log:    {proxy.log_file}\nFlows:  {proxy.flow_file}\n", flush=True)
+    print(f"Log:    {proxy.log_file}\nFlows:  {proxy.flow_file}")
+    if capture:
+        print(f"Pcap:   {capture.pcap_file}")
+    if proxy.allow_file:
+        print(f"Allow:  only the URLs in {proxy.allow_file}")
+    print(flush=True)
 
 
 def run(args):
@@ -98,25 +141,34 @@ def run(args):
     extra_config = resolve_extra_config(args)
     data = DataDir(project)
     data.create()
+    allow_file, rules = resolve_allow_file(args, project, data)
 
     with data.lock():
         # 1. Copy the opencode config into the sandbox home and edit its URLs
         reverse = sync_config(data, Path.home(), project, extra_config,
                               {args.port, args.web_port})
+        if allow_file:
+            warn_about_blocked_providers(rules, reverse)
+            if args.bluetooth:
+                warn("--bluetooth reaches system services that the allow list "
+                     "does not cover")
 
         user_umask = os.umask(0o077)  # keeps logs, flows and sockets private
-        log_file, flow_file = data.new_log_files()
+        log_file, flow_file, pcap_file, pasta_log = data.new_run_files()
         proxy = Proxy(args.ui == "web", args.port, args.web_port, reverse,
-                      data.mitmproxy, log_file, flow_file)
+                      data.mitmproxy, log_file, flow_file, allow_file)
 
         # 2. Start mitmproxy, and the bridge if the network is isolated
         with tempfile.TemporaryDirectory(
                 prefix="oc-sandbox.", dir=os.environ["XDG_RUNTIME_DIR"]) as run_dir:
             with proxy.running():
-                socket_dir = None
-                if not args.network:
-                    socket_dir = Path(run_dir)
-                    start_host_bridge(socket_dir, proxy.ports)
+                socket_dir = Path(run_dir) / "sockets"
+                socket_dir.mkdir()
+                start_host_bridge(socket_dir, proxy.ports)
+                capture = None
+                if args.network:
+                    capture = Capture(pcap_file, pasta_log,
+                                      write_resolv_conf(Path(run_dir)))
 
                 command = bwrap_command(SandboxSettings(
                     project=project,
@@ -125,9 +177,10 @@ def run(args):
                     proxy_port=args.port,
                     ports=proxy.ports,
                     socket_dir=socket_dir,
+                    capture=capture,
                     bluetooth=args.bluetooth,
                 ))
-                print_summary(proxy, data)
+                print_summary(proxy, data, capture)
 
                 # 3. Launch the sandbox and wait for it
                 os.umask(user_umask)
@@ -136,8 +189,9 @@ def run(args):
 
 
 def _terminate(signum, _frame):
+    print ("asdasdasdasd")
     raise SystemExit(128 + signum)
-
+ 
 
 def main(argv=None):
     args = parse_args(argv)

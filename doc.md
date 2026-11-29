@@ -18,6 +18,10 @@
    - [ocsandbox/bridge.py](#48-ocsandboxbridgepy)
    - [ocsandbox/net.py](#49-ocsandboxnetpy)
    - [ocsandbox/errors.py](#410-ocsandboxerrorspy)
+   - [ocsandbox/datadir.py](#411-ocsandboxdatadirpy)
+   - [ocsandbox/configsync.py](#412-ocsandboxconfigsyncpy)
+   - [ocsandbox/capture.py](#413-ocsandboxcapturepy)
+   - [ocsandbox/allowlist.py](#414-ocsandboxallowlistpy)
 5. [Security notes](#5-security-notes)
 6. [Troubleshooting](#6-troubleshooting)
 7. [Common changes](#7-common-changes)
@@ -29,9 +33,9 @@
 
 On each run the tool:
 
-1. Reads your opencode config files and collects every provider `baseURL`.
-2. Starts `mitmweb` or `mitmdump` on the host, with one forward proxy and one reverse proxy per upstream LLM server.
-3. Tells opencode to use the reverse proxy URLs, through an environment variable. **Config files are never modified.**
+1. Copies your opencode config into the sandbox home's `.config/opencode/`.
+2. Changes each provider `baseURL` there to a local reverse proxy URL. **Your own config files and project files are never modified.**
+3. Starts `mitmweb` or `mitmdump` on the host, with one forward proxy and one reverse proxy per upstream LLM server. All persistent data is kept in a [`sandbox_data`](#data-folder) folder next to the project.
 4. Opens a bash shell inside `bwrap`, with your project mounted at `/workspace`.
 5. Stops the proxy and removes temporary files when the shell exits.
 
@@ -43,10 +47,14 @@ oc-sandbox/
 └── ocsandbox/
     ├── __init__.py       package marker
     ├── cli.py            options and startup sequence
-    ├── config.py         reads opencode configs, rewrites baseURLs
+    ├── config.py         parses opencode configs and edits baseURLs
+    ├── configsync.py     copies the config into the sandbox home
+    ├── datadir.py        the sandbox_data folder
     ├── proxy.py          starts, checks and stops mitmproxy
     ├── stream_addon.py   mitmproxy addon for streaming replies
     ├── sandbox.py        bwrap mounts and environment variables
+    ├── capture.py        --network: captured networking with pasta
+    ├── allowlist.py      --allow: block everything that is not listed
     ├── bridge.py         network bridge, host and sandbox sides
     ├── net.py            port helpers
     └── errors.py         shared error type
@@ -57,12 +65,15 @@ oc-sandbox/
 | Module | Imports from the package |
 |---|---|
 | `oc-sandbox.py` | `cli` |
-| `cli` | `bridge`, `config`, `errors`, `net`, `proxy`, `sandbox` |
+| `cli` | `allowlist`, `bridge`, `capture`, `configsync`, `datadir`, `errors`, `net`, `proxy`, `sandbox` |
+| `capture` | `errors` |
+| `configsync` | `config`, `errors` |
+| `datadir` | `errors` |
 | `config` | `errors`, `net` |
-| `proxy` | `errors`, `net` (and passes the path of `stream_addon.py` to mitmproxy) |
-| `sandbox` | `errors` (and mounts `bridge.py` into the sandbox) |
+| `proxy` | `allowlist`, `errors`, `net` (and passes the paths of `stream_addon.py` and `allowlist.py` to mitmproxy) |
+| `sandbox` | `capture`, `errors` (and mounts `bridge.py` into the sandbox) |
 | `net` | `errors` |
-| `bridge`, `errors`, `stream_addon` | none |
+| `allowlist`, `bridge`, `errors`, `stream_addon` | none |
 
 ---
 
@@ -79,7 +90,8 @@ oc-sandbox/
 | Host | `XDG_RUNTIME_DIR` set (normal in a desktop or systemd login session) |
 | Host | opencode at `~/.opencode/bin/opencode`, executable |
 | Host | The directory `/lib64` |
-| Sandbox (default mode) | `python3` in `/usr/local/bin`, `/usr/bin` or `/bin` |
+| Host, `--network` only | `pasta` (package `passt`), read and write access to `/dev/net/tun`, and a user other than root |
+| Sandbox | `python3` in `/usr/local/bin`, `/usr/bin` or `/bin` |
 
 Only the Python standard library is used.
 
@@ -89,50 +101,182 @@ Only the Python standard library is used.
 oc-sandbox.py [options] [PROJECT_DIR]
 ```
 
-`PROJECT_DIR` defaults to the current directory.
+`PROJECT_DIR` defaults to the current directory. Its parent folder must be writable, because the data folder is created there.
 
 | Option | Default | Meaning |
 |---|---|---|
 | `--web` | on | Run `mitmweb`, which has a browser UI |
 | `--no-ui` | off | Run `mitmdump`: log and flow file only. Cannot be combined with `--web` |
-| `--network` | off | Use the host network instead of an isolated one |
+| `--network` | off | Allow direct internet and LAN access, and record it all. See [network capture](#network-capture) |
+| `--allow FILE` | none | Block everything except the URLs in FILE. Not with `--network`. See [allow list](#allow-list) |
 | `--port PORT` | `8085` | Forward proxy port |
 | `--web-port PORT` | `8081` | mitmweb UI port |
-| `--config FILE` | none | An extra opencode config that lives outside the sandbox home and project |
+| `--config FILE` | none | An extra opencode config, merged into the sandbox's `opencode.jsonc`. See [opencode config](#opencode-config) |
 | `--bluetooth` | off | Expose the system D-Bus so that BlueZ tools work |
 | `-h`, `--help` | | Show help |
 
 Examples:
 
 ```bash
-./oc-sandbox.py ~/myproject
-./oc-sandbox.py --no-ui ~/myproject
-./oc-sandbox.py --network --port 9000 --web-port 9001 ~/myproject
-./oc-sandbox.py --config ~/.config/opencode/opencode.jsonc ~/myproject
+./oc-sandbox.py root_folder/environment_data/my_project
+./oc-sandbox.py --no-ui root_folder/environment_data/my_project
+./oc-sandbox.py --network --port 9000 --web-port 9001 .
+./oc-sandbox.py --config ~/.config/opencode/opencode.jsonc .
 ```
 
 Inside the shell, type `opencode`. Your host's `~/.opencode/bin/opencode` is mounted read-only at `/home/sandbox/.opencode/bin/opencode`, and that directory is first in `PATH`. Automatic updates are disabled inside the sandbox, so update opencode on the host.
+
+### Data folder
+
+All persistent data is stored in `sandbox_data/`, next to the project:
+
+```
+root_folder/
+└── environment_data/
+    ├── my_project/              PROJECT_DIR
+    └── sandbox_data/            created automatically, mode 0700
+        ├── .gitignore           ignores everything in this folder
+        ├── home/                home directory inside the sandbox
+        │   └── .config/opencode/    the config opencode uses in the sandbox
+        ├── flows/               flows-<date>-<time>-<pid>.mitm
+        ├── logs/                proxy-... and pasta-<date>-<time>-<pid>.log
+        ├── captures/            capture-<date>-<time>-<pid>.pcap (--network only)
+        ├── config-state.json    real URLs behind the proxy URLs, and what was copied
+        ├── config-backup/       sandbox config files saved before being overwritten
+        ├── .lock                prevents two runs sharing this folder
+        └── mitmproxy/           CA certificate and private key, mitmproxy settings
+```
+
+- The location is always the parent of the **resolved** project path. If the project is a symlink, the data goes next to the real folder.
+- Projects in the same `environment_data` folder share one `sandbox_data`, including the sandbox home and opencode sessions.
+- opencode's settings, sessions and caches live under `home/`.
+- Only `home/` and the public CA certificate (read-only) are visible inside the sandbox.
+- **One sandbox at a time** per `sandbox_data` folder, because runs would share the config files.
+
+Not stored here, because they are not run data:
+
+| Item | Location |
+|---|---|
+| Proxy sockets and the generated `resolv.conf` | Temporary folder under `XDG_RUNTIME_DIR`, removed on exit. Socket paths have a short length limit |
+| The sandbox's `/tmp` and `/run/user/1000` | In memory, discarded on exit |
+| opencode binary | `~/.opencode/bin/opencode` |
+| A `--config` file | Wherever you keep it |
+| This tool | Its own folder |
+
+### opencode config
+
+The config is set up with plain files. No config environment variables are used.
+
+On every start:
+
+1. These files in your host home are read, if they exist:
+   - `~/.config/opencode/config.json`, `opencode.json`, `opencode.jsonc` (`XDG_CONFIG_HOME` replaces `~/.config` if set)
+   - `~/.opencode/opencode.json`, `opencode.jsonc`
+2. They are written to `sandbox_data/home/.config/opencode/`, under the same file names. If the same name exists in both places, the two are merged into one file (`~/.opencode` wins). A `--config` file goes into `opencode.jsonc`, which opencode loads last.
+3. Every provider `baseURL` in the sandbox's three global config files is changed to a local proxy URL.
+
+How each sandbox file is treated:
+
+| Situation | Result |
+|---|---|
+| You have a source file with that name | Overwritten from your file. **Edit your original, not the copy** |
+| ...and the sandbox copy had been changed, or was not made by this tool | The old file is first saved in `sandbox_data/config-backup/` |
+| It was a copy, and your source file is now gone | Removed (saved first if it had been changed) |
+| It exists only in the sandbox | Kept; only its `baseURL`s are edited |
+
+A single source file is copied as text, so comments and formatting stay. A `$schema` line is added if missing, because opencode would otherwise add it itself. A merged file is rewritten as plain JSON, without comments.
+
+A file that exists only in the sandbox still takes part in opencode's own merge. In particular, a sandbox-only `opencode.jsonc` wins over a copied `opencode.json`. Look for `config: editing sandbox ...` in the startup output.
+
+**Project configs are not edited.** A `baseURL` in `<project>/opencode.json(c)`, `<project>/.opencode/` or the sandbox's `~/.opencode/` overrides the global one, and you get a warning:
+
+- A LAN or internet address still goes through the forward proxy (tested with a LAN-style address), provided the program honours the proxy variables.
+- A `localhost` or `127.0.0.1` address does **not** reach your host, in either mode.
+
+Other limitations:
+
+- Only the JSON and JSONC files are copied. Agent, command, plugin and skill folders, `AGENTS.md` and logins stored by `opencode auth` are not.
+- `{env:...}` and `{file:...}` references, and relative paths, may not work inside the sandbox. You get a warning for `{env:` and `{file:`.
+- **API keys and tokens in your config are stored in the sandbox home** and are readable inside the sandbox.
+
+#### First run with existing data
+
+A new `home/` is empty. To reuse an earlier sandbox home, copy it once before starting:
+
+```bash
+mkdir -p environment_data/sandbox_data/home
+cp -a /path/to/old/sandbox-home/. environment_data/sandbox_data/home/
+chmod 700 environment_data/sandbox_data
+```
+
+### Allow list
+
+`--allow FILE` limits the sandbox to the URLs listed in FILE. Everything else gets `403 Forbidden`.
+
+```bash
+./oc-sandbox.py --allow environment_data/sandbox_data/allowlist.txt environment_data/my_project
+```
+
+```
+# allowlist.txt: one rule per line
+http://192.168.0.103:8080/v1       # the LLM server (must be listed)
+https://github.com/my-org          # only https, only this path and below
+pypi.org                           # http and https, any path
+files.pythonhosted.org
+*.example.com                      # subdomains only, not example.com itself
+10.0.0.5:3000                      # only this port
+```
+
+| Rule part | If given | If left out |
+|---|---|---|
+| Scheme | only `http` or `https` | both |
+| Host | exact name, or `*.` followed by a domain | required |
+| Port | only that port | 80 for http, 443 for https |
+| Path | that path and everything below it | any path |
+
+How it is enforced:
+
+- **LLM servers are not added automatically.** The sandbox can write configs, so a config is not trusted to widen the list. You get a warning for an unlisted provider server.
+- Matching uses the real server address, not the local reverse proxy address.
+- Requests whose `Host` header differs from the server are blocked.
+- Under a path rule, paths containing `.` or `..` segments (also encoded) or backslashes are blocked.
+- Only HTTP, HTTPS and WebSocket upgrades pass. Other protocols, such as SSH, are blocked even to a listed server.
+- A redirect to an unlisted URL is blocked when the client follows it.
+- Connections to an `https` server are opened when its host and port are listed; the path is checked on each request.
+- A listed WebSocket address is checked when the connection opens, not per message.
+- At startup the tool sends a test request that must be blocked. If it is not, the sandbox does not start.
+- The file must be outside the project and the sandbox home. It is read at startup, so restart after editing it.
+
+The list limits destinations, not content: data can still be sent **to** a listed server, so list only what you need, with paths where possible. `--bluetooth` is not covered.
+
+`--network` cannot be combined with `--allow`, because direct traffic cannot be filtered by URL.
+
+To see what was blocked:
+
+```bash
+grep BLOCKED sandbox_data/logs/proxy-*.log
+mitmdump --set confdir=sandbox_data/mitmproxy -n -r FLOWFILE '~hs x-oc-blocked'
+```
+
+Blocked `https` tunnels appear only in the log.
 
 ### Host environment variables
 
 | Variable | Effect |
 |---|---|
-| `SANDBOX_HOME` | Host directory used as the sandbox's home. Default: `/home/smith/Work/opencode-leash`. Created if missing |
 | `XDG_RUNTIME_DIR` | Required. Temporary proxy sockets are created under it |
-| `XDG_STATE_HOME` | Base directory for logs. Default: `~/.local/state` |
+| `XDG_CONFIG_HOME` | Where your own global opencode config is searched. Default: `~/.config` |
 | `TERM` | Copied into the sandbox. Default: `xterm-256color` |
-| `HOME` | Used to find `~/.opencode/bin/opencode`, `~/.mitmproxy` and the default log directory |
+| `HOME` | Used to find `~/.opencode/bin/opencode` and your own opencode config |
 
 Other host variables are not passed into the sandbox.
 
 ### Output files
 
-Each run writes two files to `$XDG_STATE_HOME/oc-sandbox/`:
-
 | File | Contents |
 |---|---|
-| `proxy-<date>-<time>-<pid>.log` | Output of mitmproxy |
-| `flows-<date>-<time>-<pid>.mitm` | Captured traffic in mitmproxy's flow format |
+| `sandbox_data/logs/proxy-<date>-<time>-<pid>.log` | Output of mitmproxy |
+| `sandbox_data/flows/flows-<date>-<time>-<pid>.mitm` | Captured traffic in mitmproxy's flow format |
 
 To read a flow file:
 
@@ -174,7 +318,49 @@ The sandbox has no network interface other than its own loopback. The unix socke
 
 ### Network paths, `--network` mode
 
-The sandbox shares the host network and connects to mitmproxy's ports directly. No bridge runs. LLM requests still use the rewritten URLs, but a program can ignore the proxy variables and connect anywhere.
+```
+ SANDBOX (own network namespace)             HOST
+
+ opencode, programs ──► bridge ──► unix sockets ──► mitmproxy     ──► flow file
+ using the proxy
+
+ anything else      ──► network interface ───────► pasta ─────────► internet, LAN
+                                                     │
+                                                     └──► pcap file
+```
+
+The proxy path is the same as in the default mode. In addition, the sandbox has a network interface provided by [pasta](https://passt.top/), so programs that ignore the proxy settings can connect directly, and are recorded.
+
+### Network capture
+
+| Traffic | Recorded in | Readable |
+|---|---|---|
+| Through the proxy | flow file | Decrypted requests and replies |
+| Direct, unencrypted (such as HTTP, DNS) | pcap file | Full content |
+| Direct, encrypted (such as HTTPS, SSH) | pcap file | Addresses, ports, sizes and timing; content stays encrypted |
+| Between programs inside the sandbox | not recorded | |
+| Bluetooth D-Bus (`--bluetooth`) | not recorded | Not network traffic, but system services reached this way can act outside the capture |
+
+Traffic from the sandbox to the proxy itself uses the sandbox's loopback interface, so it appears only in the flow file, not in the pcap.
+
+Differences from sharing the host network:
+
+- Services on the host's `localhost` cannot be reached directly. The forward proxy can still reach them.
+- Ports opened inside the sandbox, for example by a development server, are not reachable from the host.
+- The sandbox cannot connect to your host's own network address directly, because it has a copy of that address.
+- DNS queries go to `169.254.1.1`, which pasta forwards to your host's resolver.
+- pasta may print a few messages when the sandbox starts.
+
+Reading a capture, with Wireshark or `tcpdump`:
+
+```bash
+PCAP=$(ls -t sandbox_data/captures/*.pcap | head -1)
+wireshark "$PCAP"
+tcpdump -n -r "$PCAP"                      # every packet
+tcpdump -n -r "$PCAP" 'port 53'            # DNS lookups
+tcpdump -n -r "$PCAP" 'tcp[tcpflags] & (tcp-syn|tcp-ack) == tcp-syn'   # new IPv4 TCP connections
+tcpdump -n -A -r "$PCAP" 'tcp port 80'     # unencrypted HTTP content
+```
 
 ### The two kinds of proxy
 
@@ -192,12 +378,12 @@ An *origin* is scheme, host and port. Two providers on the same origin share one
 | 1 | `cli.parse_args` | Parse options |
 | 2 | `cli.main` | Install SIGTERM and SIGHUP handlers |
 | 3 | `cli.check_requirements` | Check programs, environment and ports |
-| 4 | `cli.resolve_paths` | Resolve project, sandbox home and extra config |
-| 5 | `config.*` | Read `baseURL`s and build the override |
-| 6 | `cli.new_log_files` | Set a private umask and choose log file names |
+| 4 | `datadir.resolve_project`, `cli.resolve_extra_config`, `datadir.DataDir` | Resolve paths, create and lock the data folder |
+| 5 | `configsync.sync_config` | Copy the config into the sandbox home and edit its `baseURL`s |
+| 6 | `DataDir.new_run_files` | Set a private umask and choose file names |
 | 7 | `cli.run` | Create a temporary directory under `XDG_RUNTIME_DIR` |
 | 8 | `proxy.Proxy.running` | Start mitmproxy and wait until it is ready |
-| 9 | `bridge.start_host_bridge` | Create unix sockets (isolated mode only) |
+| 9 | `bridge.start_host_bridge`, `capture.write_resolv_conf` | Create unix sockets; with `--network`, prepare DNS |
 | 10 | `sandbox.bwrap_command` | Build the `bwrap` command |
 | 11 | `cli.print_summary` | Print proxy address, UI URL and log paths |
 | 12 | `cli.run` | Restore your umask, run `bwrap` and wait |
@@ -210,6 +396,8 @@ An *origin* is scheme, host and port. Two providers on the same origin share one
 ### 4.1 `oc-sandbox.py`
 
 The executable you run. It imports `main` from `ocsandbox.cli` and exits with its return value.
+
+It also stops Python writing `__pycache__` folders.
 
 Python puts the script's real directory on its import path, following symlinks, so a symlink to this file from a directory in `PATH` works. The `ocsandbox/` folder must stay next to the real file.
 
@@ -224,12 +412,6 @@ Marks `ocsandbox` as a Python package. Contains only a docstring.
 ### 4.3 `ocsandbox/cli.py`
 
 Handles the command line and coordinates the other modules. It holds the order of operations and little else.
-
-#### Constant
-
-| Name | Value | Meaning |
-|---|---|---|
-| `DEFAULT_SANDBOX_HOME` | `/home/smith/Work/opencode-leash` | Used when `SANDBOX_HOME` is unset |
 
 #### `port_number(text)`
 
@@ -250,23 +432,21 @@ Fails early, before anything is started. Raises `SandboxError` if:
 - the forward proxy port is in use
 - in web mode, the two ports are equal or the web port is in use
 
-#### `resolve_paths(args)`
+#### `resolve_extra_config(args)`
 
-Returns `(project, home, config)` as `Path` objects (`config` may be `None`).
+Returns the `--config` file as an absolute `Path`, or `None` if the option was not given. Raises `SandboxError` if the file does not exist.
 
-- The project directory must exist.
-- The sandbox home is created if missing.
-- The `--config` file, if given, must exist.
+#### `resolve_allow_file(args, project, data)`
 
-The project and config paths are made absolute with symlinks resolved. The sandbox home is used as written.
+Returns `(path, rules)` for `--allow`, or `(None, None)`. Raises `SandboxError` if the file is inside the project or sandbox home, cannot be read, or has an invalid rule.
 
-#### `new_log_files()`
+#### `warn_about_blocked_providers(rules, reverse)`
 
-Creates the log directory (mode `0700`) and returns `(log_file, flow_file)`. The names include a timestamp and the process ID, so separate runs do not overwrite each other.
+Warns if the list is empty, and for each provider server whose host and port are not listed. Path rules are not checked here.
 
-#### `print_summary(proxy)`
+#### `print_summary(proxy, data, capture)`
 
-Prints the proxy program and port, the web UI URL (web mode), and both log paths.
+Prints the proxy program and port, the web UI URL (web mode), the data folder, the log and flow paths, and the pcap path with `--network`.
 
 #### `run(args)`
 
@@ -275,8 +455,9 @@ The main sequence (steps 3 to 13 above). Returns the shell's exit code, converti
 Points to preserve if you edit it:
 
 - The umask is set to `077` before log files and sockets are created, then **restored before the sandbox starts**, so files you create inside it get your normal permissions.
+- The lock is taken before the config files are touched, and held until the sandbox has been cleaned up.
 - `proxy.running()` is nested inside the temporary directory block, so the proxy stops before the directory is removed.
-- `socket_dir = None` is how `--network` mode is signalled to `sandbox.py`.
+- A `Capture` object is how `--network` mode is signalled to `sandbox.py`. The bridge runs in both modes.
 - Port numbers given with `--port` and `--web-port` are reserved, so no reverse proxy takes them. The web port is reserved even with `--no-ui`.
 
 #### `_terminate(signum, frame)`
@@ -291,45 +472,53 @@ Parses arguments, installs the handlers for SIGTERM and SIGHUP, and calls `run`.
 
 ### 4.4 `ocsandbox/config.py`
 
-Finds provider URLs and produces the override that points them at the proxy.
+Parses opencode configs and edits provider URLs. It does not decide which files are used; that is `configsync.py`.
 
 #### Constants
 
 | Name | Meaning |
 |---|---|
 | `REVERSE_BASE_PORT` | `8090`, the first port tried for reverse proxies |
-| `JSONC_COMMENT` | Regular expression matching strings, `//` comments and `/* */` comments |
-| `JSONC_TRAILING_COMMA` | Regular expression matching strings and commas that precede `}` or `]` |
+| `SCHEMA_URL` | Value of the `$schema` line added to copies |
+| `CONFIG_NAMES` | `opencode.json`, `opencode.jsonc` |
+| `GLOBAL_NAMES` | `config.json` plus `CONFIG_NAMES`, in opencode's loading order |
+| `CONCAT_KEYS` | `plugin`, `instructions`: lists that are appended, not replaced |
+| `ATOMIC_KEYS` | `permission`: never mixed between two files |
+| `STRING` | Pattern for a quoted JSON string |
+| `JSONC_COMMENT` | Matches strings, `//` comments and `/* */` comments |
+| `JSONC_TRAILING_COMMA` | Matches strings and commas that precede `}` or `]` |
+| `BASE_URL` | Matches a `"baseURL": "..."` pair, skipping other strings and comments |
+| `OPENING_BRACE` | Matches the first `{` that is not in a comment |
 
-Both expressions match strings first and put them back unchanged. This keeps the `//` in `"http://..."` from being treated as a comment.
+The expressions match strings first and leave them unchanged. This keeps the `//` in `"http://..."` from being treated as a comment.
 
 #### `warn(message)`
 
 Prints `Warning: ...` to standard error.
 
-#### `load_jsonc(path)`
+#### `parse_jsonc(text, source)`
 
-Reads a JSON or JSONC file (a byte order mark is accepted), removes comments and trailing commas, and parses it. An empty file gives `{}`.
+Removes comments and trailing commas and parses the text. Empty text gives `{}`. Raises `SandboxError`, naming `source`, if it is not valid or not a JSON object.
 
-#### `config_candidates(sandbox_home, project, extra=None)`
+#### `read_text(path)`
 
-Returns the paths to examine, **lowest precedence first**:
+Reads a file as UTF-8 (a byte order mark is accepted). Raises `SandboxError` if it cannot.
 
-| Order | Path |
-|---|---|
-| 1 | `<sandbox home>/.config/opencode/config.json` |
-| 2 | `<sandbox home>/.config/opencode/opencode.json` |
-| 3 | `<sandbox home>/.config/opencode/opencode.jsonc` |
-| 4 | the `--config` file |
-| 5 | `<project>/opencode.json`, then `.jsonc` |
-| 6 | `<sandbox home>/.opencode/opencode.json`, then `.jsonc` |
-| 7 | `<project>/.opencode/opencode.json`, then `.jsonc` |
+#### `base_urls(config, source)`
 
-Not examined: parent directories of the project, `OPENCODE_CONFIG_DIR`, remote organisation config and system-managed config.
+Returns `{provider name: baseURL}`, read from `provider.<name>.options.baseURL`.
 
-#### `read_base_urls(paths)`
+#### `replace_base_urls(text, replacements)`
 
-Returns `{provider name: baseURL}`, read from `provider.<name>.options.baseURL`. Missing files are skipped. A later file overrides an earlier one for the same provider. A file that cannot be read or parsed raises `SandboxError` naming it.
+Replaces `baseURL` values in the text according to `{old URL: new URL}`. Everything else, including comments, is untouched.
+
+#### `add_schema(text, source)`
+
+Returns the text with a `$schema` line added if it has none.
+
+#### `merge(base, higher)`
+
+Returns two configs merged, with `higher` winning. Objects are merged key by key, `CONCAT_KEYS` lists are appended, `ATOMIC_KEYS` and everything else are replaced.
 
 #### `split_url(url)`
 
@@ -341,33 +530,19 @@ Returns the parsed URL, or `None` if it cannot be proxied:
 - it has no host name
 - it embeds a user name or password (`user@host`)
 
-#### `rewrite_base_urls(urls, reserved_ports)`
+#### class `ReverseProxies`
 
-Returns `(override, ports)`:
+`ReverseProxies(reserved_ports)` hands out one local port per upstream *origin* (scheme, host and port). `ports` is `{origin: local port}`, which `proxy.py` uses.
 
-- `override`: the config fragment for opencode
-- `ports`: `{upstream origin: local port}` for mitmproxy
+##### `local_url(url)`
 
-For each usable URL the scheme becomes `http`, the host becomes `127.0.0.1:<port>`, and the path and query are kept. mitmproxy makes the real upstream connection, using HTTPS if the original did.
+Returns the local URL standing for `url`, or `None` if it cannot be proxied. The scheme becomes `http`, the host becomes `127.0.0.1:<port>`, and path and query are kept. mitmproxy makes the real upstream connection, using HTTPS if the original did.
 
-Example input:
-
-```json
-{"strata": "http://192.168.0.103:8080/v1"}
+```
+http://192.168.0.103:8080/v1   ->   http://127.0.0.1:8090/v1
 ```
 
-Result:
-
-```python
-override = {"provider": {"strata": {"options": {"baseURL": "http://127.0.0.1:8090/v1"}}}}
-ports    = {"http://192.168.0.103:8080": 8090}
-```
-
-The override contains only `baseURL`. opencode merges it over your config, so models, limits and agents stay as you wrote them.
-
-A URL that cannot be rewritten produces a warning and is left unchanged. It then depends on the forward proxy variables, and a `localhost` address of this kind will not reach the host in isolated mode. If nothing at all can be rewritten, the override is `{}` and a warning is printed.
-
-Config is read once at startup. **Restart the sandbox after adding a provider or changing a URL.**
+A URL that cannot be proxied produces a warning and is left as it was.
 
 ---
 
@@ -380,11 +555,11 @@ Manages the mitmproxy process.
 | Name | Value |
 |---|---|
 | `STREAM_ADDON` | Path of `stream_addon.py` beside this file |
-| `CA_CERT` | `~/.mitmproxy/mitmproxy-ca-cert.pem` |
+| `ALLOW_ADDON` | Path of `allowlist.py` beside this file |
 
 #### class `Proxy`
 
-`Proxy(web, port, web_port, reverse, log_file, flow_file)`
+`Proxy(web, port, web_port, reverse, confdir, log_file, flow_file, allow_file=None)`
 
 | Argument / attribute | Meaning |
 |---|---|
@@ -392,12 +567,18 @@ Manages the mitmproxy process.
 | `port` | Forward proxy port |
 | `web_port` | UI port (used only in web mode) |
 | `reverse` | `{upstream origin: local port}` |
+| `confdir` | mitmproxy's configuration folder, `sandbox_data/mitmproxy` |
+| `allow_file` | The `--allow` file, or `None` |
 | `log_file`, `flow_file` | Output paths |
 | `program` | `"mitmweb"` or `"mitmdump"`, derived from `web` |
 
 ##### `ports` (property)
 
 The forward port followed by all reverse ports: everything the sandbox must reach. The web UI port is not included.
+
+##### `ca_cert` (property)
+
+`<confdir>/mitmproxy-ca-cert.pem`, the public certificate.
 
 ##### `command()`
 
@@ -407,10 +588,12 @@ Builds the argument list:
 |---|---|
 | `--mode regular@127.0.0.1:PORT` | Forward proxy |
 | `--mode reverse:ORIGIN@127.0.0.1:PORT` | One per upstream |
+| `--set confdir=...` | Keep certificates in the data folder instead of `~/.mitmproxy` |
 | `-s stream_addon.py` | Enable streaming of replies |
 | `-w FLOWFILE` | Save captured traffic |
 | `--set store_streamed_bodies=true` | Keep streamed bodies so they can be inspected |
 | `--set connection_strategy=lazy` | Connect upstream only when a request needs it, so the proxy starts even if the LLM server is down |
+| `-s allowlist.py`, `--set rawtcp=false` | Enforce the allow list; pass HTTP only (`--allow`) |
 | `--set web_host=127.0.0.1` | UI reachable from this machine only (web mode) |
 | `--set web_port=...` | UI port (web mode) |
 | `--set web_open_browser=false` | Do not open a browser (web mode) |
@@ -422,7 +605,16 @@ A context manager. On entry it starts mitmproxy and waits until it is ready. On 
 - Standard input is closed, and all output goes to the log file, so nothing writes over the terminal.
 - `start_new_session=True` keeps Ctrl-C in your terminal from reaching the proxy.
 - `PYTHONUNBUFFERED=1` makes log lines appear immediately.
+- `PYTHONDONTWRITEBYTECODE=1` avoids `__pycache__` folders next to the addon.
 - During cleanup SIGINT, SIGTERM and SIGHUP are ignored, so a second signal cannot interrupt it.
+
+##### `_environment()`
+
+The environment for mitmproxy. Sets `OC_ALLOWLIST` when there is an allow list.
+
+##### `_blocks_unlisted()`
+
+Sends a request for an unlisted address through the forward proxy and returns `True` only if the addon blocked it. If not, startup fails.
 
 ##### `web_url()`
 
@@ -471,7 +663,6 @@ Builds the `bwrap` command. This is the file to edit to change what the sandbox 
 | `SANDBOX_BRIDGE` | `/run/oc-bridge.py` | Bridge script inside |
 | `SANDBOX_SOCKETS` | `/run/oc-proxy` | Proxy sockets inside |
 | `SANDBOX_CA` | `/run/oc-ca.pem` | CA certificate inside |
-| `SANDBOX_CONFIG` | `/run/oc-config.jsonc` | `--config` file inside |
 | `SANDBOX_OPENCODE_DIR` | `/home/sandbox/.opencode/bin` | First entry of `PATH` inside |
 | `SANDBOX_OPENCODE` | `/home/sandbox/.opencode/bin/opencode` | opencode binary inside |
 
@@ -482,13 +673,12 @@ All inputs needed to build the command.
 | Field | Type | Meaning |
 |---|---|---|
 | `project` | `Path` | Mounted at `/workspace` |
-| `home` | `Path` | Mounted at `/home/sandbox` |
+| `home` | `Path` | `sandbox_data/home`, mounted at `/home/sandbox` |
 | `ca_cert` | `Path` | mitmproxy's public certificate |
 | `proxy_port` | `int` | Forward proxy port |
 | `ports` | `list` | All ports to bridge |
-| `config_override` | `dict` | Rewritten provider URLs |
-| `socket_dir` | `Path` or `None` | Socket directory; `None` selects the host network |
-| `extra_config` | `Path` or `None` | The `--config` file |
+| `socket_dir` | `Path` | Directory with the proxy sockets |
+| `capture` | `Capture` or `None` | Set for `--network` |
 | `bluetooth` | `bool` | Expose the system D-Bus |
 
 #### `environment(settings)`
@@ -509,10 +699,9 @@ Returns the sandbox's environment variables:
 | `NODE_EXTRA_CA_CERTS` | `SANDBOX_CA` | Trust the proxy (Node.js and compatible) |
 | `CURL_CA_BUNDLE` | `SANDBOX_CA` | Trust the proxy (curl) |
 | `GIT_SSL_CAINFO` | `SANDBOX_CA` | Trust the proxy (git) |
-| `OPENCODE_CONFIG_CONTENT` | override as JSON | Rewritten provider URLs |
 | `OPENCODE_DISABLE_AUTOUPDATE` | `1` | The binary is mounted read-only |
 
-`bwrap_command` also adds `OPENCODE_CONFIG` (with `--config`) and `DBUS_SYSTEM_BUS_ADDRESS` (with `--bluetooth`).
+`bwrap_command` also adds `DBUS_SYSTEM_BUS_ADDRESS` (with `--bluetooth`). The config is not passed through the environment.
 
 #### `bwrap_command(settings)`
 
@@ -528,7 +717,8 @@ Isolation flags:
 | `--unshare-pid` | Host processes are not visible |
 | `--unshare-ipc` | Separate shared memory and message queues |
 | `--unshare-uts` | Separate host name namespace |
-| `--unshare-net` | Separate network (isolated mode only) |
+| `--unshare-net` | Network with no way out (default mode only; with `--network`, pasta provides the network) |
+| `--uid`, `--gid` | Your user and group (`--network` only, because pasta starts `bwrap` as root of its namespace) |
 
 Filesystem:
 
@@ -542,24 +732,24 @@ Filesystem:
 | `/workspace` | project (also the starting directory) | **read-write** | always |
 | `/run/user/1000` | empty tmpfs, mode `0700` | read-write | always |
 | `/run/oc-ca.pem` | CA certificate | read-only | always |
-| `/run/oc-proxy` | socket directory | read-only mount; sockets remain connectable | isolated |
-| `/run/oc-bridge.py` | `bridge.py` | read-only | isolated |
-| `/run/systemd/resolve` | same host path, if present | read-only | `--network` |
-| `/run/oc-config.jsonc` | `--config` file | read-only | `--config` |
+| `/run/oc-proxy` | socket directory | read-only mount; sockets remain connectable | always |
+| `/run/oc-bridge.py` | `bridge.py` | read-only | always |
+| target of `/etc/resolv.conf` | generated `resolv.conf` | read-only | `--network` |
 | `/run/dbus/system_bus_socket` | same host path | read-only mount; socket remains connectable | `--bluetooth` |
 
 The final command inside the sandbox is:
 
-- isolated mode: `python3 -I /run/oc-bridge.py /run/oc-proxy PORT...`
-- `--network`: `/bin/bash`
+```
+python3 -I /run/oc-bridge.py /run/oc-proxy PORT...
+```
 
-In isolated mode, `SandboxError` is raised if no `python3` is found in `SANDBOX_PATH`.
+With `--network`, the whole `bwrap` command is wrapped by `capture.pasta_command`. `SandboxError` is raised if no `python3` is found in `SANDBOX_PATH`.
 
 ---
 
 ### 4.8 `ocsandbox/bridge.py`
 
-Connects the isolated sandbox to mitmproxy. A network namespace blocks TCP to the host, but a unix socket shared through the filesystem still works:
+Connects the sandbox, which has its own network namespace in both modes, to mitmproxy. A network namespace blocks TCP to the host, but a unix socket shared through the filesystem still works:
 
 ```
 sandbox TCP port ──► unix socket ──► host TCP port (mitmproxy)
@@ -633,6 +823,197 @@ The port is released again before mitmproxy binds it. If another program takes i
 
 An expected problem, such as a busy port or a broken config. `cli.main` prints it as a single message without a traceback.
 
+### 4.11 `ocsandbox/datadir.py`
+
+Decides where persistent data goes. See [Data folder](#data-folder).
+
+#### Constant
+
+| Name | Value |
+|---|---|
+| `DATA_DIR_NAME` | `sandbox_data` |
+
+#### class `DataDir`
+
+`DataDir(project)` takes the resolved project path and sets these paths without creating anything:
+
+| Attribute | Path |
+|---|---|
+| `root` | `<project parent>/sandbox_data` |
+| `home` | `<root>/home` |
+| `flows` | `<root>/flows` |
+| `logs` | `<root>/logs` |
+| `captures` | `<root>/captures` |
+| `mitmproxy` | `<root>/mitmproxy` |
+| `config_state` | `<root>/config-state.json` |
+| `config_backups` | `<root>/config-backup` |
+
+It raises `SandboxError` if the project is inside a folder named `sandbox_data`, or contains one directly or one level down. Either would let the sandbox read the data.
+
+##### `create()`
+
+Creates missing folders (new ones with mode `0700`) and a `.gitignore` containing `*`. Existing files and permissions are left alone.
+
+##### `lock()`
+
+A context manager holding an exclusive lock on `<root>/.lock`. Raises `SandboxError` if another run holds it.
+
+##### `new_run_files()`
+
+Returns the paths `(proxy log, flow file, pcap file, pasta log)`. The names include a timestamp and process ID, so runs do not overwrite each other.
+
+#### `resolve_project(text)`
+
+Returns the project as an absolute path with symlinks resolved. Raises `SandboxError` if it is not a directory.
+
+---
+
+### 4.12 `ocsandbox/configsync.py`
+
+Writes the config into `sandbox_data/home/.config/opencode/`. The rules are in [opencode config](#opencode-config).
+
+The sandbox can write to that folder, so nothing in it is trusted. Without care, a symlink placed there could make the tool read or overwrite files on your host. Folders and files are therefore opened relative to directory handles, with symlinks refused.
+
+#### Safe file access
+
+##### `open_config_dir(home)`
+
+A context manager that opens `<home>/.config/opencode`, creating missing folders, and yields a directory handle. Refuses symlinks.
+
+##### `read_file(dir_fd, name)`
+
+Returns the text of a file in that folder, or `None` if it does not exist. Refuses symlinks and anything that is not a regular file.
+
+##### `write_file(dir_fd, name, text)`
+
+Writes a new temporary file (mode `0600`) and moves it over `name` in one step.
+
+#### State and backups
+
+##### `load_state(path)`
+
+Reads `config-state.json`, which has two parts:
+
+| Key | Contents |
+|---|---|
+| `originals` | `{provider: {local URL: real URL}}`, so that a file edited earlier can be pointed at a new port |
+| `written` | `{file name: fingerprint}` for files copied from your config |
+
+##### `save_state(path, state)`
+
+Replaces the state file in one step. It is saved before the config files change, so real URLs are not lost if a run is interrupted. **Do not delete this file** while sandbox-only config files contain proxy URLs.
+
+##### `digest(text)`
+
+SHA-256 fingerprint, used to detect changes to a copy.
+
+##### `back_up(directory, name, text)`
+
+Saves old content as `config-backup/<name>.<date>-<time>-<pid>` (mode `0600`).
+
+#### Sources and entry point
+
+##### `host_sources(user_home, extra=None)`
+
+Returns, for each sandbox file name, the list of your files that go into it.
+
+##### `render(paths)`
+
+Returns the text for one sandbox file: an exact copy of a single source, or merged JSON for several. Warns about `{env:` and `{file:`.
+
+##### `warn_about_overrides(sandbox_home, project)`
+
+Warns about `baseURL`s in configs that outrank the global one and are not edited.
+
+##### `sync_config(data, user_home, project, extra, reserved_ports)`
+
+Does the whole job: gathers sources, copies and edits, saves state, makes backups, removes old copies and a `host-config.json` left by an earlier version, and prints what it did. All files are checked before any is overwritten. Returns `{upstream origin: local port}`.
+
+---
+
+### 4.13 `ocsandbox/capture.py`
+
+Provides captured networking for `--network`. See [network capture](#network-capture).
+
+#### Constants
+
+| Name | Value | Meaning |
+|---|---|---|
+| `TUN_DEVICE` | `/dev/net/tun` | Needed by pasta |
+| `RESOLV_CONF` | `/etc/resolv.conf` | Resolver settings |
+| `DNS_ADDRESS` | `169.254.1.1` | DNS server seen by the sandbox |
+
+#### dataclass `Capture`
+
+| Field | Meaning |
+|---|---|
+| `pcap_file` | Where packets are written |
+| `log_file` | pasta's log |
+| `resolv_conf` | File mounted over the sandbox's resolver settings |
+
+#### `check_capture_requirements()`
+
+Raises `SandboxError` if `pasta` is missing, the user is root, or `/dev/net/tun` is not readable and writable.
+
+#### `write_resolv_conf(directory)`
+
+Writes a `resolv.conf` naming `DNS_ADDRESS`, keeping the host's `search`, `domain` and `options` lines.
+
+#### `pasta_command(command, capture)`
+
+Returns `command` wrapped in `pasta`:
+
+| Option | Purpose |
+|---|---|
+| `--foreground` | Stay attached until the sandbox exits |
+| `--quiet`, `--log-file` | Limit messages and keep a log |
+| `--config-net` | Configure the network interface in the sandbox |
+| `--tcp-ports none`, `--udp-ports none` | Do not expose sandbox ports on the host |
+| `--tcp-ns none`, `--udp-ns none` | Do not forward host `localhost` ports into the sandbox |
+| `--no-map-gw` | Do not map the gateway address to the host |
+| `--dns-forward` | Forward DNS queries to the host's resolver |
+| `--pcap` | Record all packets crossing the interface |
+
+---
+
+### 4.14 `ocsandbox/allowlist.py`
+
+Enforces `--allow`. See [allow list](#allow-list). The launcher imports it to check the file; mitmproxy loads it as an addon. It must import only the standard library at module level.
+
+#### Constants
+
+| Name | Value | Meaning |
+|---|---|---|
+| `ENV_VARIABLE` | `OC_ALLOWLIST` | Tells the addon where the list is |
+| `BLOCKED_HEADER` | `x-oc-blocked` | Marks replies made by the addon |
+| `DEFAULT_PORTS` | http 80, https 443 | Used when a rule has no port |
+
+#### Rules
+
+| Name | Purpose |
+|---|---|
+| class `Rule` | `scheme`, `host`, `port`, `path` |
+| `normalise_host(host)` | Lower case, without a trailing dot |
+| `parse_rule(text)` | One line to a `Rule`; raises `ValueError` |
+| `load_rules(path)` | All rules in a file; errors name the line |
+| `host_matches(rule, host)` | Exact or wildcard host match |
+| `port_matches(rule, scheme, port)` | Port match, applying defaults |
+| `server_allowed(rules, host, port)` | May a connection to this server be opened? |
+| `path_matches(rule, path)` | Path prefix match on whole segments, rejecting traversal |
+| `url_allowed(rules, scheme, host, port, path)` | Full check of a request |
+| `host_header_matches(value, host, port)` | Does a `Host` value name the destination? |
+
+#### class `AllowList`
+
+The addon. Any error during a check blocks the traffic.
+
+| Hook | Checks |
+|---|---|
+| `http_connect` | Tunnel requests: host and port |
+| `requestheaders` | Every request, before it is sent: URL and `Host` headers |
+| `server_connect` | A final check before any connection to a server |
+| `_block` | Logs `BLOCKED ...` and answers with 403 |
+
 ---
 
 ## 5. Security notes
@@ -645,21 +1026,27 @@ The sandbox limits what an agent can touch. The proxy **records** traffic; it do
 - The host runtime directory (session D-Bus, SSH agent, Wayland and audio sockets) is not shared.
 - Only mitmproxy's public certificate is mounted, not its private key.
 - Host environment variables are cleared.
-- In isolated mode there is no direct network connection.
+- In the default mode there is no direct network connection.
+- With `--network`, direct traffic is recorded by a process outside the sandbox, and the capture file is not visible inside.
 - TLS certificate checking stays enabled.
 
 ### What to keep in mind
 
 | Topic | Detail |
 |---|---|
+| Data folder | `sandbox_data/` holds the CA private key and captured secrets. Never open a folder containing it as the project. The tool refuses this for the folder itself and one level below, not deeper |
 | Writable mounts | The project and sandbox home can be changed freely. Review changes before running them on the host |
 | Location of this tool | **Keep `oc-sandbox/` outside the project and sandbox home.** Otherwise the agent can edit code that later runs on your host |
-| Reach of the forward proxy | It will connect anywhere the host can, including your LAN, the internet and services on the host's `localhost`. Raw TCP through it is possible |
-| mitmweb UI | Also reachable through the forward proxy. It is protected by its token on recent mitmproxy versions; older ones may not require one |
+| Reach of the forward proxy | Without `--allow`, it will connect anywhere the host can, including your LAN, the internet and services on the host's `localhost`. Raw TCP through it is possible |
+| mitmweb UI | Without `--allow`, also reachable through the forward proxy. It is protected by its token on recent mitmproxy versions; older ones may not require one |
 | Other local users | The proxy ports listen on `127.0.0.1` and can be used by other users of the same machine while it runs |
 | `/etc` | Readable inside the sandbox, subject to normal file permissions |
-| `--network` | The sandbox can reach host `localhost` services and abstract unix sockets, and can bypass the forward proxy |
+| `--network` | The sandbox can connect directly to the internet and your LAN. This is recorded but **not blocked**, and encrypted traffic that bypasses the proxy is not decrypted |
+| `--allow` | Limits where traffic goes, not what is sent to listed servers |
+| Packet captures | Contain complete packets, including anything sent unencrypted. They grow with traffic and are never deleted automatically |
 | `--bluetooth` | Exposes the whole system D-Bus, not only BlueZ. The read-only mount does not restrict messages sent over it |
+| Your config | Keys and tokens in your opencode config are copied into the sandbox home, readable inside the sandbox, and stay there until the copy is replaced or removed |
+| Config folder | The sandbox can write to its config folder. The tool never follows symlinks there, and overwrites copied files on the next start. Backups may also contain keys |
 | Logs | Flow files hold prompts and secrets in readable form to anyone with access to your account |
 
 ---
@@ -675,14 +1062,32 @@ The sandbox limits what an agent can touch. The proxy **records** traffic; it do
 | `port 8081 is already in use` | Another program on the UI port | Use `--web-port` |
 | `mitmproxy exited. Log (...)` | mitmproxy could not start | Read the log lines shown |
 | `timed out waiting for port N` | Startup took more than 15 s | Check the log |
-| `CA certificate not found at ...` | Certificate missing from `~/.mitmproxy` | Check mitmproxy's configuration directory |
+| `CA certificate not found at ...` | Certificate missing from `sandbox_data/mitmproxy` | Check the log and the folder's permissions |
+| `'...' is inside a sandbox_data folder` | The project path goes through the data folder | Move the project |
+| `'...' contains '.../sandbox_data', ...` | A folder above the project was passed | Pass the project folder itself |
 | `cannot create the proxy sockets: AF_UNIX path too long` | Long `XDG_RUNTIME_DIR` | Use a shorter path |
 | `cannot parse ...` | Syntax error in an opencode config | Fix the named file |
-| `no provider baseURL found` | Config is somewhere not examined | Use `--config FILE` |
+| `no provider baseURL found` | No config in your home or the sandbox home | Add one, or use `--config FILE` |
+| `'...' is not a real folder` or `sandbox config '...' is not a regular file` | A symlink or special file in the sandbox's config folder | Check what created it, remove it and start again |
+| `could not edit the baseURL values in ...` | Unusual layout, such as a comment between `"baseURL"` and its value | Move the comment |
+| `another sandbox is already running with ...` | A second run on the same `sandbox_data` | Exit the first one |
+| `... sets baseURL ... NOT changed to a proxy URL` | A project config overrides the provider | Remove that `baseURL` from the project config |
+| A change made to the sandbox config disappeared | The file is a copy of yours | Edit your original. The old version is in `config-backup/` |
 | `the sandbox needs python3 in ...` | Python installed elsewhere | Install a system `python3` |
 | `bwrap: Can't find source path ...` | A mounted host path is missing | Create it or edit `sandbox.py` |
 | `502 Bad Gateway` from a request | mitmproxy cannot reach the upstream server | Check the server address and that it is running |
 | TLS error for an HTTPS upstream with a self-signed certificate | mitmproxy verifies upstream certificates | Have mitmproxy trust that certificate (option `ssl_verify_upstream_trusted_ca`) |
+| `403 ... Blocked by the sandbox allow list` | The URL is not listed | Add a rule and restart |
+| `cannot read allow list ...: line N` | Invalid rule | Fix that line |
+| `the allow list '...' is inside '...'` | The sandbox could edit the file | Move it, for example to `sandbox_data/` |
+| `the allow list is not being enforced` | The addon did not take effect | Check the log; do not work around it |
+| `--allow cannot be used with --network` | Direct traffic cannot be filtered | Drop `--network` |
+| `--network needs 'pasta' ...` | Package missing | Install `passt` |
+| `--network cannot run as root` | Started with `sudo` or as root | Use your normal user |
+| `--network needs read and write access to /dev/net/tun` | Device missing or restricted | Check that the `tun` kernel module is loaded and the device's permissions |
+| pasta cannot open the capture file | A security profile such as AppArmor restricts where pasta writes | Keep the project under your home directory, and check the system log |
+| `--network`: a direct HTTPS request fails the certificate check | The CA variables point to the proxy certificate only | Let the program use the proxy, or point it to `/etc/ssl/certs/ca-certificates.crt` |
+| `--network`: a service on the host cannot be reached | Host services are deliberately not forwarded | Reach it through the forward proxy, which can access the host's `localhost` |
 | Ctrl-C at the shell prompt closes the sandbox | Likely a consequence of `--new-session` | Expected. Type `exit` to leave deliberately |
 | Clipboard or audio does not work | The host runtime directory is not shared | Expected |
 
@@ -710,9 +1115,9 @@ Use `--bind` for read-write access. Mount as little as possible.
 
 Add an entry to the dictionary in `sandbox.environment`.
 
-### Change the default sandbox home
+### Change where data is stored
 
-Edit `DEFAULT_SANDBOX_HOME` in `cli.py`, or set `SANDBOX_HOME`.
+Edit `DataDir.__init__` in `datadir.py`.
 
 ### Pass another option to mitmproxy
 
@@ -735,9 +1140,15 @@ Tested in a Linux container with mitmproxy 12.3.1 and opencode 1.19.6, against a
 
 - `opencode run` through the proxy with two providers, in web, no-UI and `--network` modes
 - streamed replies and 20 parallel requests
-- direct connections blocked in isolated mode
+- direct connections blocked in the default mode
+- `--allow` in web and no-UI modes: unlisted hosts, ports and paths, path traversal, differing `Host` headers, tunnels, non-HTTP data, reverse ports and pipelined requests; refusal to start when the addon fails
+- `--network` as an unprivileged user: direct HTTPS, HTTP and UDP present in the capture, host services on `localhost` unreachable, no capabilities in the sandbox, sandbox ports not exposed on the host, the terminal UI, signals, and a loopback DNS resolver behind a symlinked `resolv.conf`
 - `--config`, and launching through a symlink
 - the opencode terminal UI starting in a pseudo-terminal
 - cleanup after exit, Ctrl-C, SIGTERM and SIGHUP
+- copying the host config, editing sandbox-only configs over several starts and port changes, `--config`, backups and removal of old copies
+- rejection of symlinks and a named pipe in the sandbox config folder, and the one-run lock
+- a project config with a non-loopback `baseURL` being captured by the forward proxy
+- the data folder layout, and that flows and keys are not visible inside the sandbox
 
 **Not tested:** a real Strata server, `--bluetooth`, HTTPS upstreams and Python versions as old as 3.8.

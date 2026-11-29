@@ -5,7 +5,8 @@
     └── sandbox_data/
         ├── home/            home directory inside the sandbox
         ├── flows/           captured traffic
-        ├── logs/            mitmproxy output
+        ├── logs/            mitmproxy and pasta output
+    ├── captures/        packet captures (--network only)
     ├── config-state.json  real URLs behind the proxy URLs in the sandbox config
     ├── config-backup/   sandbox config files that were about to be overwritten
         └── mitmproxy/       certificates, including the CA private key
@@ -42,6 +43,7 @@ class DataDir:
         self.home = self.root / "home"
         self.flows = self.root / "flows"
         self.logs = self.root / "logs"
+        self.captures = self.root / "captures"
         self.mitmproxy = self.root / "mitmproxy"
         self.config_state = self.root / "config-state.json"
         self.config_backups = self.root / "config-backup"
@@ -49,7 +51,8 @@ class DataDir:
     def create(self):
         """Create any missing folders."""
         self.root.mkdir(mode=0o700, exist_ok=True)
-        for directory in (self.home, self.flows, self.logs, self.mitmproxy):
+        for directory in (self.home, self.flows, self.logs, self.captures,
+                          self.mitmproxy):
             directory.mkdir(mode=0o700, exist_ok=True)
         # Keep secrets out of git if a folder above is a repository
         gitignore = self.root / ".gitignore"
@@ -67,11 +70,13 @@ class DataDir:
                     f"another sandbox is already running with {self.root}") from error
             yield
 
-    def new_log_files(self):
-        """Return (log file, flow file) for this run."""
+    def new_run_files(self):
+        """Return (proxy log, flows, pcap, pasta log) paths for this run."""
         stamp = f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
         return (self.logs / f"proxy-{stamp}.log",
-                self.flows / f"flows-{stamp}.mitm")
+                self.flows / f"flows-{stamp}.mitm",
+                self.captures / f"capture-{stamp}.pcap",
+                self.logs / f"pasta-{stamp}.log")
 
 
 def resolve_project(text):

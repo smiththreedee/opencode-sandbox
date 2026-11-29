@@ -1,5 +1,6 @@
 """Start, watch and stop mitmproxy on the host."""
 
+import http.client
 import os
 import re
 import signal
@@ -8,15 +9,19 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from .allowlist import BLOCKED_HEADER, ENV_VARIABLE
 from .errors import SandboxError
 from .net import port_open
 
 STREAM_ADDON = Path(__file__).resolve().with_name("stream_addon.py")
+ALLOW_ADDON = Path(__file__).resolve().with_name("allowlist.py")
 
 
 class Proxy:
-    def __init__(self, web, port, web_port, reverse, confdir, log_file, flow_file):
+    def __init__(self, web, port, web_port, reverse, confdir, log_file, flow_file,
+                 allow_file=None):
         """reverse is {upstream origin: local port}."""
+        self.allow_file = allow_file
         self.confdir = confdir
         self.web = web
         self.port = port
@@ -47,6 +52,9 @@ class Proxy:
             "--set", "store_streamed_bodies=true",
             "--set", "connection_strategy=lazy",
         ]
+        if self.allow_file:
+            # rawtcp off: only HTTP gets through, because only HTTP can be checked
+            command += ["-s", str(ALLOW_ADDON), "--set", "rawtcp=false"]
         if self.web:
             command += [
                 "--set", "web_host=127.0.0.1",
@@ -63,8 +71,7 @@ class Proxy:
             process = subprocess.Popen(
                 self.command(), stdin=subprocess.DEVNULL, stdout=log,
                 stderr=subprocess.STDOUT, start_new_session=True,
-                env={**os.environ, "PYTHONUNBUFFERED": "1",
-                     "PYTHONDONTWRITEBYTECODE": "1"})
+                env=self._environment())
         try:
             self._wait_until_ready(process)
             yield self
@@ -74,10 +81,30 @@ class Proxy:
                 signal.signal(signum, signal.SIG_IGN)
             _stop(process)
 
+    def _environment(self):
+        env = {**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+        env.pop(ENV_VARIABLE, None)
+        if self.allow_file:
+            env[ENV_VARIABLE] = str(self.allow_file)
+        return env
+
     def web_url(self):
         # Newer mitmweb versions log a URL that includes the access token
         match = re.search(rf"https?://\S*:{self.web_port}/\S*", self._log_text())
         return match.group() if match else f"http://127.0.0.1:{self.web_port}/"
+
+    def _blocks_unlisted(self):
+        """mitmproxy keeps running if an addon fails to load, so check it works."""
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            connection.request("GET", "http://allow-list-check.invalid/")
+            response = connection.getresponse()
+            return (response.status == 403
+                    and response.getheader(BLOCKED_HEADER) == "1")
+        except (OSError, http.client.HTTPException):
+            return False
+        finally:
+            connection.close()
 
     def _log_text(self):
         try:
@@ -103,6 +130,8 @@ class Proxy:
             fail("mitmproxy exited")
         if not self.ca_cert.is_file():
             fail(f"CA certificate not found at {self.ca_cert}")
+        if self.allow_file and not self._blocks_unlisted():
+            fail("the allow list is not being enforced")
 
 
 def _stop(process):

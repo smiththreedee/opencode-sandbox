@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+from .capture import RESOLV_CONF, Capture, pasta_command
 from .errors import SandboxError
 
 BLUETOOTH_SOCKET = "/run/dbus/system_bus_socket"
@@ -28,7 +29,8 @@ class SandboxSettings:
     ca_cert: Path
     proxy_port: int
     ports: list                # all proxy ports the sandbox must reach
-    socket_dir: Optional[Path]  # None means: use the host network
+    socket_dir: Path           # unix sockets leading to the proxy
+    capture: Optional[Capture] = None  # set for --network
     bluetooth: bool = False
 
 
@@ -88,25 +90,32 @@ def bwrap_command(settings):
         command += ["--ro-bind", BLUETOOTH_SOCKET, BLUETOOTH_SOCKET]
         env["DBUS_SYSTEM_BUS_ADDRESS"] = f"unix:path={BLUETOOTH_SOCKET}"
 
-    if settings.socket_dir is None:
-        # DNS often goes through a symlink into /run/systemd/resolve
-        resolve = "/run/systemd/resolve"
-        if os.path.isdir(resolve):
-            command += ["--ro-bind", resolve, resolve]
-        inner = ["/bin/bash"]
+    python = shutil.which("python3", path=SANDBOX_PATH)
+    if not python:
+        raise SandboxError(f"the sandbox needs python3 in {SANDBOX_PATH}")
+    command += [
+        "--ro-bind", str(settings.socket_dir), SANDBOX_SOCKETS,
+        "--ro-bind", str(BRIDGE_SCRIPT), SANDBOX_BRIDGE,
+    ]
+    inner = [python, "-I", SANDBOX_BRIDGE, SANDBOX_SOCKETS,
+             *map(str, settings.ports)]
+
+    if settings.capture is None:
+        command.append("--unshare-net")  # no network apart from the proxy
     else:
-        python = shutil.which("python3", path=SANDBOX_PATH)
-        if not python:
-            raise SandboxError(f"the sandbox needs python3 in {SANDBOX_PATH}")
+        # The network comes from pasta, which runs us as root in its own user
+        # namespace: switch back to your normal user and group
         command += [
-            "--unshare-net",
-            "--ro-bind", str(settings.socket_dir), SANDBOX_SOCKETS,
-            "--ro-bind", str(BRIDGE_SCRIPT), SANDBOX_BRIDGE,
+            "--uid", str(os.getuid()),
+            "--gid", str(os.getgid()),
+            "--ro-bind", str(settings.capture.resolv_conf),
+            os.path.realpath(RESOLV_CONF),
         ]
-        inner = [python, "-I", SANDBOX_BRIDGE, SANDBOX_SOCKETS,
-                 *map(str, settings.ports)]
 
     command.append("--clearenv")
     for key, value in env.items():
         command += ["--setenv", key, value]
-    return command + inner
+    command += inner
+    if settings.capture is None:
+        return command
+    return pasta_command(command, settings.capture)
