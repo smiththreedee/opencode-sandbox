@@ -154,7 +154,7 @@ def run(args):
                      "does not cover")
 
         user_umask = os.umask(0o077)  # keeps logs, flows and sockets private
-        log_file, flow_file, pcap_file, pasta_log = data.new_run_files()
+        log_file, flow_file, pcap_file = data.new_run_files()
         proxy = Proxy(args.ui == "web", args.port, args.web_port, reverse,
                       data.mitmproxy, log_file, flow_file, allow_file)
 
@@ -167,8 +167,7 @@ def run(args):
                 start_host_bridge(socket_dir, proxy.ports)
                 capture = None
                 if args.network:
-                    capture = Capture(pcap_file, pasta_log,
-                                      write_resolv_conf(Path(run_dir)))
+                    capture = Capture(pcap_file, write_resolv_conf(Path(run_dir)))
 
                 command = bwrap_command(SandboxSettings(
                     project=project,
@@ -189,9 +188,8 @@ def run(args):
 
 
 def _terminate(signum, _frame):
-    print ("asdasdasdasd")
     raise SystemExit(128 + signum)
- 
+
 
 def main(argv=None):
     args = parse_args(argv)

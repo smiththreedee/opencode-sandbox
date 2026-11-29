@@ -71,12 +71,11 @@ class DataDir:
             yield
 
     def new_run_files(self):
-        """Return (proxy log, flows, pcap, pasta log) paths for this run."""
+        """Return (proxy log, flows, pcap) paths for this run."""
         stamp = f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
         return (self.logs / f"proxy-{stamp}.log",
                 self.flows / f"flows-{stamp}.mitm",
-                self.captures / f"capture-{stamp}.pcap",
-                self.logs / f"pasta-{stamp}.log")
+                self.captures / f"capture-{stamp}.pcap")
 
 
 def resolve_project(text):

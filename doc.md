@@ -139,7 +139,7 @@ root_folder/
         ├── home/                home directory inside the sandbox
         │   └── .config/opencode/    the config opencode uses in the sandbox
         ├── flows/               flows-<date>-<time>-<pid>.mitm
-        ├── logs/                proxy-... and pasta-<date>-<time>-<pid>.log
+        ├── logs/                proxy-<date>-<time>-<pid>.log
         ├── captures/            capture-<date>-<time>-<pid>.pcap (--network only)
         ├── config-state.json    real URLs behind the proxy URLs, and what was copied
         ├── config-backup/       sandbox config files saved before being overwritten
@@ -349,7 +349,12 @@ Differences from sharing the host network:
 - Ports opened inside the sandbox, for example by a development server, are not reachable from the host.
 - The sandbox cannot connect to your host's own network address directly, because it has a copy of that address.
 - DNS queries go to `169.254.1.1`, which pasta forwards to your host's resolver.
-- pasta may print a few messages when the sandbox starts.
+- pasta may print messages in the terminal, when the sandbox starts or while it runs. They are not saved to a file.
+
+pasta and AppArmor: newer Debian and Ubuntu packages confine pasta. Its profile lets it write files in your home directory, but not read them there. So:
+
+- pasta writes only the capture file. `--log-file` is not used, because pasta opens its log for reading and writing, which the profile refuses.
+- `sandbox_data` (and so the project) must be under your home directory, or under `/tmp`, after symlinks are resolved.
 
 Reading a capture, with Wireshark or `tcpdump`:
 
@@ -860,7 +865,7 @@ A context manager holding an exclusive lock on `<root>/.lock`. Raises `SandboxEr
 
 ##### `new_run_files()`
 
-Returns the paths `(proxy log, flow file, pcap file, pasta log)`. The names include a timestamp and process ID, so runs do not overwrite each other.
+Returns the paths `(proxy log, flow file, pcap file)`. The names include a timestamp and process ID, so runs do not overwrite each other.
 
 #### `resolve_project(text)`
 
@@ -948,7 +953,6 @@ Provides captured networking for `--network`. See [network capture](#network-cap
 | Field | Meaning |
 |---|---|
 | `pcap_file` | Where packets are written |
-| `log_file` | pasta's log |
 | `resolv_conf` | File mounted over the sandbox's resolver settings |
 
 #### `check_capture_requirements()`
@@ -966,7 +970,7 @@ Returns `command` wrapped in `pasta`:
 | Option | Purpose |
 |---|---|
 | `--foreground` | Stay attached until the sandbox exits |
-| `--quiet`, `--log-file` | Limit messages and keep a log |
+| `--quiet` | Limit messages |
 | `--config-net` | Configure the network interface in the sandbox |
 | `--tcp-ports none`, `--udp-ports none` | Do not expose sandbox ports on the host |
 | `--tcp-ns none`, `--udp-ns none` | Do not forward host `localhost` ports into the sandbox |
@@ -1085,7 +1089,9 @@ The sandbox limits what an agent can touch. The proxy **records** traffic; it do
 | `--network needs 'pasta' ...` | Package missing | Install `passt` |
 | `--network cannot run as root` | Started with `sudo` or as root | Use your normal user |
 | `--network needs read and write access to /dev/net/tun` | Device missing or restricted | Check that the `tun` kernel module is loaded and the device's permissions |
-| pasta cannot open the capture file | A security profile such as AppArmor restricts where pasta writes | Keep the project under your home directory, and check the system log |
+| `Couldn't open log file .../pasta-...log: Permission denied` | An older version of this tool passed `--log-file`, which pasta's AppArmor profile refuses | Update the tool |
+| pasta cannot open the capture file | A security profile such as AppArmor restricts where pasta writes | Keep the project under your home directory |
+| Other `Permission denied` with `--network` | Possibly another security profile rule | `sudo journalctl -k \| grep DENIED` shows what was refused |
 | `--network`: a direct HTTPS request fails the certificate check | The CA variables point to the proxy certificate only | Let the program use the proxy, or point it to `/etc/ssl/certs/ca-certificates.crt` |
 | `--network`: a service on the host cannot be reached | Host services are deliberately not forwarded | Reach it through the forward proxy, which can access the host's `localhost` |
 | Ctrl-C at the shell prompt closes the sandbox | Likely a consequence of `--new-session` | Expected. Type `exit` to leave deliberately |
@@ -1151,4 +1157,6 @@ Tested in a Linux container with mitmproxy 12.3.1 and opencode 1.19.6, against a
 - a project config with a non-loopback `baseURL` being captured by the forward proxy
 - the data folder layout, and that flows and keys are not visible inside the sandbox
 
-**Not tested:** a real Strata server, `--bluetooth`, HTTPS upstreams and Python versions as old as 3.8.
+- `--network` with pasta 2024-02-20 and 2025-05-03: the only file pasta opens in `sandbox_data` is the capture, write-only
+
+**Not tested:** `--network` with AppArmor enforcing (the test system has none), a real Strata server, `--bluetooth`, HTTPS upstreams and Python versions as old as 3.8.

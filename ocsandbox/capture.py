@@ -24,7 +24,6 @@ DNS_ADDRESS = "169.254.1.1"
 @dataclass
 class Capture:
     pcap_file: Path
-    log_file: Path       # pasta's own messages
     resolv_conf: Path    # replaces /etc/resolv.conf inside the sandbox
 
 
@@ -66,8 +65,10 @@ def pasta_command(command, capture):
         "--udp-ns", "none",
         "--no-map-gw",
         "--dns-forward", DNS_ADDRESS,
+        # The only file pasta writes. No --log-file: pasta opens its log for
+        # reading too, which its AppArmor profile does not allow. Its warnings
+        # and errors go to the terminal instead
         "--pcap", str(capture.pcap_file),
-        "--log-file", str(capture.log_file),
         "--",
         *command,
     ]
