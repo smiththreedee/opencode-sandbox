@@ -2,17 +2,28 @@
 
     sandbox TCP port -> unix socket -> host TCP port (mitmproxy)
 
+It also goes the other way, for --expose and --gui:
+
+    host TCP port or unix socket -> unix socket -> sandbox TCP port or Xpra
+
 This file is used on both sides. The host imports start_host_bridge().
 Inside the sandbox it is mounted alone and run as a script, so it must only
 import the standard library.
 """
 
 import asyncio
+import json
 import os
 import signal
 import socket
 import sys
 import threading
+import time
+
+# The one folder the sandbox may write to. It holds sockets made inside the sandbox.
+SANDBOX_OUT = "/run/oc-out"
+GUI_DISPLAY = ":100"
+GUI_COMMAND_VARIABLE = "OC_GUI_COMMAND"
 
 
 async def pipe(reader, writer):
@@ -42,10 +53,39 @@ def forward_to(connect):
     return handle
 
 
+def out_socket(name):
+    """Path of a socket in the writable folder, as seen from inside the sandbox."""
+    return f"{SANDBOX_OUT}/{name}.sock"
+
+
 # --- Host side -------------------------------------------------------------
 
-def start_host_bridge(socket_dir, ports):
+def forward_into_sandbox(out_dir, name):
+    """Connection handler that forwards to a socket the sandbox created.
+
+    The sandbox can replace that socket with a link to any socket you can
+    reach, such as your desktop session bus. A server reports the name it
+    was bound to, and only the real one is trusted: nothing is sent to
+    anything else.
+    """
+    path = os.path.join(out_dir, name + ".sock")
+
+    async def connect():
+        reader, writer = await asyncio.open_unix_connection(path)
+        if writer.get_extra_info("peername") != out_socket(name):
+            writer.close()
+            raise OSError(f"{path} is not the sandbox's socket")
+        return reader, writer
+
+    return forward_to(connect)
+
+
+def start_host_bridge(socket_dir, ports, forwards=(), out_dir=None):
     """Listen on one unix socket per port, in a background thread.
+
+    forwards is a list of (listen, name) for connections into the sandbox.
+    listen is ("tcp", port) or ("unix", path), and name is the sandbox's
+    socket, made by sandbox_main, inside out_dir.
 
     Raises RuntimeError if the sockets cannot be created.
     """
@@ -60,6 +100,14 @@ def start_host_bridge(socket_dir, ports):
                 lambda port=port: asyncio.open_connection("127.0.0.1", port))
             servers.append(await asyncio.start_unix_server(handler, path))
             os.chmod(path, 0o600)
+        for (kind, where), name in forwards:
+            handler = forward_into_sandbox(out_dir, name)
+            if kind == "tcp":
+                servers.append(
+                    await asyncio.start_server(handler, "127.0.0.1", where))
+            else:
+                servers.append(await asyncio.start_unix_server(handler, where))
+                os.chmod(where, 0o600)
         ready.set()
         await asyncio.gather(*(s.serve_forever() for s in servers))
 
@@ -78,10 +126,20 @@ def start_host_bridge(socket_dir, ports):
 
 # --- Sandbox side ----------------------------------------------------------
 
-def serve_sandbox_side(socket_dir, listeners):
-    """Forward each listening TCP socket to its unix socket. Never returns."""
+def serve_sandbox_side(socket_dir, listeners, exposed=()):
+    """Forward each listening TCP socket to its unix socket. Never returns.
+
+    Each exposed port is also made reachable from the host, through a unix
+    socket in the writable folder.
+    """
     async def serve():
         servers = []
+        for port in exposed:
+            path = out_socket(f"expose-{port}")
+            handler = forward_to(
+                lambda port=port: asyncio.open_connection("127.0.0.1", port))
+            servers.append(await asyncio.start_unix_server(handler, path))
+            os.chmod(path, 0o600)
         for port, listener in listeners:
             path = os.path.join(socket_dir, f"{port}.sock")
             handler = forward_to(
@@ -92,7 +150,44 @@ def serve_sandbox_side(socket_dir, listeners):
     asyncio.run(serve())
 
 
-def sandbox_main(socket_dir, ports):
+def start_gui(command):
+    """Start the Xpra server and wait for its display and socket.
+
+    Returns the display name, or None if it did not start.
+    """
+    log_path = os.path.join(os.environ["HOME"], ".xpra-server.log")
+    pid = os.fork()
+    if pid == 0:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        # The distribution's defaults start a session program, which fails
+        # here and shows an error window
+        os.environ["XPRA_SYSTEM_CONF_DIRS"] = "/nonexistent"
+        try:
+            log = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            devnull = os.open(os.devnull, os.O_RDONLY)
+            os.dup2(devnull, 0)
+            os.dup2(log, 1)
+            os.dup2(log, 2)
+            os.execvp(command[0], command)
+        finally:
+            os._exit(127)
+
+    display_socket = f"/tmp/.X11-unix/X{GUI_DISPLAY.lstrip(':')}"
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        if os.waitpid(pid, os.WNOHANG)[0]:
+            break
+        if os.path.exists(display_socket) and os.path.exists(out_socket("xpra")):
+            time.sleep(1)  # the socket is made before the server is ready
+            # Tells the host it can attach
+            open(os.path.join(SANDBOX_OUT, "gui-ready"), "w").close()
+            return GUI_DISPLAY
+        time.sleep(0.2)
+    print(f"oc-sandbox: the display did not start, see {log_path}", file=sys.stderr)
+    return None
+
+
+def sandbox_main(socket_dir, ports, exposed=()):
     """Start the bridge in a child process, then become a bash shell."""
     # Listen before forking, so the ports are ready when the shell starts
     listeners = []
@@ -110,12 +205,17 @@ def sandbox_main(socket_dir, ports):
         for fd in (0, 1, 2):
             os.dup2(devnull, fd)
         try:
-            serve_sandbox_side(socket_dir, listeners)
+            serve_sandbox_side(socket_dir, listeners, exposed)
         finally:
             os._exit(1)
 
     for _, listener in listeners:
         listener.close()
+    gui_command = os.environ.pop(GUI_COMMAND_VARIABLE, None)
+    if gui_command:
+        display = start_gui(json.loads(gui_command))
+        if display:
+            os.environ["DISPLAY"] = display
     # Python ignores these signals and the shell would inherit that
     signal.signal(signal.SIGPIPE, signal.SIG_DFL)
     signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
@@ -124,5 +224,9 @@ def sandbox_main(socket_dir, ports):
 
 
 if __name__ == "__main__":
-    # Usage: bridge.py SOCKET_DIR PORT...
-    sandbox_main(sys.argv[1], [int(p) for p in sys.argv[2:]])
+    # Usage: bridge.py SOCKET_DIR PORT... [--expose PORT...]
+    # With OC_GUI_COMMAND set, it is the command that starts the Xpra server
+    arguments = sys.argv[2:]
+    split = arguments.index("--expose") if "--expose" in arguments else len(arguments)
+    sandbox_main(sys.argv[1], [int(p) for p in arguments[:split]],
+                 [int(p) for p in arguments[split + 1:]])

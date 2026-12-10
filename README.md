@@ -4,7 +4,7 @@ Runs [opencode](https://opencode.ai) in a bubblewrap sandbox. All its traffic go
 
 ## Requirements
 
-Linux with `bwrap` and `mitmproxy` (`mitmweb`, `mitmdump`), Python 3.8+, opencode at `~/.opencode/bin/opencode`. `--network` also needs `pasta` (package `passt`), access to `/dev/net/tun`, and a non-root user.
+Linux with `bwrap` and `mitmproxy` (`mitmweb`, `mitmdump`), Python 3.8+, opencode at `~/.opencode/bin/opencode`. `--gui` also needs `xpra` and `Xvfb`, and a graphical session. `--network` also needs `pasta` (package `passt`), access to `/dev/net/tun`, and a non-root user.
 
 Keep this tool outside the project, so the agent cannot edit it.
 
@@ -23,6 +23,10 @@ Keep this tool outside the project, so the agent cannot edit it.
 | `--port N`, `--web-port N` | Proxy and UI ports (8085, 8081) |
 | `--config FILE` | Extra opencode config, merged into the sandbox config |
 | `--bluetooth` | Give access to the system D-Bus |
+| `--ro-mount SRC[:DEST]` | Show a host folder inside, read-only (repeatable) |
+| `--path DIR` | Add DIR (inside the sandbox) to `PATH` (repeatable) |
+| `--expose PORT` | Reach a server on PORT inside the sandbox at `127.0.0.1` on the host (repeatable) |
+| `--gui` | Show the windows of programs run inside (such as `google-chrome`) on your desktop, using Xpra |
 
 Examples:
 
@@ -30,6 +34,21 @@ Examples:
 ./oc-sandbox.py ~/work/environment_data/my_project
 ./oc-sandbox.py --allow ~/work/environment_data/sandbox_data/allowlist.txt ~/work/environment_data/my_project
 ```
+
+## Other programs, a browser and a web UI
+
+Mount the program read-only, expose its port, and start it yourself in the sandbox shell. Its settings and data stay in the sandbox home.
+
+```bash
+./oc-sandbox.py --gui --expose 3773 \
+    --ro-mount ~/src/t3code \
+    --ro-mount ~/.bun --path ~/.bun/bin \
+    ~/work/environment_data/my_project
+```
+
+- `--expose`: open the `Expose:` address it prints in your browser.
+- `--gui`: type `google-chrome` in the sandbox shell and its window appears on your desktop. It has its own profile and uses the proxy, so its traffic is recorded and obeys `--allow`.
+- A read-only program that writes into its own folder will fail. Give it a writable place for caches.
 
 ## Allow list
 

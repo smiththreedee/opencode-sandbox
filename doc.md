@@ -22,6 +22,10 @@
    - [ocsandbox/configsync.py](#412-ocsandboxconfigsyncpy)
    - [ocsandbox/capture.py](#413-ocsandboxcapturepy)
    - [ocsandbox/allowlist.py](#414-ocsandboxallowlistpy)
+   - [ocsandbox/token_addon.py](#415-ocsandboxtoken_addonpy)
+   - [ocsandbox/gui.py](#416-ocsandboxguipy)
+   - [ocsandbox/mounts.py](#417-ocsandboxmountspy)
+   - [ocsandbox/chrome_wrapper.sh](#418-ocsandboxchrome_wrappersh)
 5. [Security notes](#5-security-notes)
 6. [Troubleshooting](#6-troubleshooting)
 7. [Common changes](#7-common-changes)
@@ -55,6 +59,10 @@ oc-sandbox/
     ├── sandbox.py        bwrap mounts and environment variables
     ├── capture.py        --network: captured networking with pasta
     ├── allowlist.py      --allow: block everything that is not listed
+    ├── token_addon.py    gives the mitmweb UI a token chosen by the launcher
+    ├── gui.py            --gui: windows on your desktop through Xpra
+    ├── mounts.py         checks --ro-mount and --path
+    ├── chrome_wrapper.sh how google-chrome and chromium start inside the sandbox
     ├── bridge.py         network bridge, host and sandbox sides
     ├── net.py            port helpers
     └── errors.py         shared error type
@@ -65,15 +73,17 @@ oc-sandbox/
 | Module | Imports from the package |
 |---|---|
 | `oc-sandbox.py` | `cli` |
-| `cli` | `allowlist`, `bridge`, `capture`, `configsync`, `datadir`, `errors`, `net`, `proxy`, `sandbox` |
+| `cli` | `allowlist`, `bridge`, `capture`, `configsync`, `datadir`, `errors`, `gui`, `mounts`, `net`, `proxy`, `sandbox` |
+| `gui` | `bridge`, `errors`, `mounts` (and copies `chrome_wrapper.sh`) |
+| `mounts` | `errors` |
 | `capture` | `errors` |
 | `configsync` | `config`, `errors` |
 | `datadir` | `errors` |
 | `config` | `errors`, `net` |
-| `proxy` | `allowlist`, `errors`, `net` (and passes the paths of `stream_addon.py` and `allowlist.py` to mitmproxy) |
-| `sandbox` | `capture`, `errors` (and mounts `bridge.py` into the sandbox) |
+| `proxy` | `allowlist`, `errors`, `net`, `token_addon` (and passes the paths of the three addons to mitmproxy) |
+| `sandbox` | `bridge` (its constants), `capture`, `errors` (and mounts `bridge.py` into the sandbox) |
 | `net` | `errors` |
-| `allowlist`, `bridge`, `errors`, `stream_addon` | none |
+| `allowlist`, `bridge`, `errors`, `stream_addon`, `token_addon` | none |
 
 ---
 
@@ -113,6 +123,10 @@ oc-sandbox.py [options] [PROJECT_DIR]
 | `--web-port PORT` | `8081` | mitmweb UI port |
 | `--config FILE` | none | An extra opencode config, merged into the sandbox's `opencode.jsonc`. See [opencode config](#opencode-config) |
 | `--bluetooth` | off | Expose the system D-Bus so that BlueZ tools work |
+| `--ro-mount SRC[:DEST]` | none | Make a host folder or file visible, read-only, inside the sandbox. Repeatable. See [tools and ports](#tools-and-ports-for-other-programs) |
+| `--path DIR` | none | Add DIR (a path **inside** the sandbox) to `PATH`. Repeatable |
+| `--expose PORT` | none | Make a server on `PORT` inside the sandbox reachable at `127.0.0.1` on the host. Repeatable |
+| `--gui` | off | Show the windows of programs run in the sandbox on your desktop, using Xpra. See [GUI](#gui-and-chrome) |
 | `-h`, `--help` | | Show help |
 
 Examples:
@@ -208,6 +222,55 @@ mkdir -p environment_data/sandbox_data/home
 cp -a /path/to/old/sandbox-home/. environment_data/sandbox_data/home/
 chmod 700 environment_data/sandbox_data
 ```
+
+### Tools and ports for other programs
+
+The sandbox is meant to run more than opencode, for example a web UI for coding agents run from a source checkout.
+
+```bash
+./oc-sandbox.py --expose 3773 \
+    --ro-mount ~/src/t3code \
+    --ro-mount ~/.bun --path ~/.bun/bin \
+    root_folder/environment_data/my_project
+```
+
+| Option | Effect |
+|---|---|
+| `--ro-mount SRC` | `SRC` appears inside at the same path, read-only. `SRC:DEST` puts it at `DEST`. The sandbox can read it but not change it |
+| `--path DIR` | `DIR`, as seen from inside, is put first in `PATH`. Use it for the `bin` folder of a mounted toolchain |
+| `--expose PORT` | A server listening on `127.0.0.1:PORT` inside is reachable from the host. The host port is `PORT`, or the next free one if it is taken. The summary prints the address |
+
+Inside the shell, start the program yourself. Its settings and state go to the sandbox home (`sandbox_data/home`), so nothing is read from or written to the host's configuration.
+
+Rules and limits:
+
+- `--ro-mount` refuses your home folder (or a folder that contains it), the sandbox data folder, your runtime folder (`XDG_RUNTIME_DIR`), and destinations such as `/`, `/workspace`, `/proc`, `/dev` and `/run`. Mount the folders you need, not their parents.
+- Read-only means a program that writes into its own folder (caches, build output, state) fails. Point it at a writable place, such as the sandbox home or `/tmp`, if it has an option for that.
+- Everything mounted is readable by the agent. Do not mount folders with secrets.
+- The exposed port is open to every user of the host while the sandbox runs. A program inside the sandbox serves what the browser shows, so treat that page like any website.
+- `--expose` works in both network modes. Programs in the sandbox still reach the network only through the proxy (or, with `--network`, directly and recorded).
+
+### GUI and Chrome
+
+`--gui` starts an [Xpra](https://xpra.org) server **inside** the sandbox, with its own X display, and attaches an Xpra client to it on your desktop. Programs started in the sandbox shell open as ordinary windows on your desktop.
+
+```bash
+./oc-sandbox.py --gui root_folder/environment_data/my_project
+# inside the sandbox shell
+google-chrome https://example.com &
+```
+
+Why Xpra: sharing your X session would let any program in the sandbox read your keyboard and screen. With Xpra the sandbox only has its own display, and the clipboard, file transfer, printing, notifications, audio and webcam are switched off on both sides.
+
+What you get:
+
+- `DISPLAY` is set inside. Your own display, `WAYLAND_DISPLAY` and `/tmp/.X11-unix` are not visible.
+- `google-chrome`, `google-chrome-stable`, `chromium` and `chromium-browser` run [a wrapper](#418-ocsandboxchrome_wrappersh) around your installed browser. The profile lives in the sandbox home. Its traffic goes through the proxy, and so is recorded, and is limited by `--allow`.
+- The browser's own folder is mounted read-only when it is outside `/usr`, as for the Google Chrome package in `/opt/google/chrome`.
+- The Xpra client's output goes to `sandbox_data/logs/xpra-client-*.log`, and the server's to `sandbox_data/home/.xpra-server.log`.
+- To reconnect after closing the client: `xpra attach socket:<path>`, printed in the summary.
+
+Needs `xpra` (with its X11 server part) and `Xvfb` on the host, and a graphical session. Snap-packaged browsers are not supported, because snap does not run inside another sandbox.
 
 ### Allow list
 
@@ -449,9 +512,9 @@ Returns `(path, rules)` for `--allow`, or `(None, None)`. Raises `SandboxError` 
 
 Warns if the list is empty, and for each provider server whose host and port are not listed. Path rules are not checked here.
 
-#### `print_summary(proxy, data, capture)`
+#### `print_summary(proxy, data, capture, exposed=None, gui_socket=None)`
 
-Prints the proxy program and port, the web UI URL (web mode), the data folder, the log and flow paths, and the pcap path with `--network`.
+Prints the proxy program and port, the web UI URL (web mode), the data folder, the log and flow paths, and the pcap path with `--network`. Also the allow list, each exposed port (`exposed` maps sandbox port to host port) and, with `--gui`, the command to reconnect.
 
 #### `run(args)`
 
@@ -561,6 +624,7 @@ Manages the mitmproxy process.
 |---|---|
 | `STREAM_ADDON` | Path of `stream_addon.py` beside this file |
 | `ALLOW_ADDON` | Path of `allowlist.py` beside this file |
+| `TOKEN_ADDON` | Path of `token_addon.py` beside this file |
 
 #### class `Proxy`
 
@@ -598,6 +662,7 @@ Builds the argument list:
 | `-w FLOWFILE` | Save captured traffic |
 | `--set store_streamed_bodies=true` | Keep streamed bodies so they can be inspected |
 | `--set connection_strategy=lazy` | Connect upstream only when a request needs it, so the proxy starts even if the LLM server is down |
+| `-s token_addon.py` | Use the launcher's token for the UI (web only) |
 | `-s allowlist.py`, `--set rawtcp=false` | Enforce the allow list; pass HTTP only (`--allow`) |
 | `--set web_host=127.0.0.1` | UI reachable from this machine only (web mode) |
 | `--set web_port=...` | UI port (web mode) |
@@ -615,7 +680,7 @@ A context manager. On entry it starts mitmproxy and waits until it is ready. On 
 
 ##### `_environment()`
 
-The environment for mitmproxy. Sets `OC_ALLOWLIST` when there is an allow list.
+The environment for mitmproxy. Sets `OC_ALLOWLIST` when there is an allow list, and `OC_WEB_TOKEN` for the web UI.
 
 ##### `_blocks_unlisted()`
 
@@ -623,7 +688,7 @@ Sends a request for an unlisted address through the forward proxy and returns `T
 
 ##### `web_url()`
 
-Searches the log for the UI URL, which includes the access token on mitmproxy versions that print one. Falls back to `http://127.0.0.1:<web_port>/`.
+Returns `http://127.0.0.1:<web_port>/?token=<web_token>`. `web_token` is a random value created for each run, so nothing is read from the log. mitmproxy versions without a login ignore it.
 
 ##### `_log_text()`
 
@@ -685,6 +750,12 @@ All inputs needed to build the command.
 | `socket_dir` | `Path` | Directory with the proxy sockets |
 | `capture` | `Capture` or `None` | Set for `--network` |
 | `bluetooth` | `bool` | Expose the system D-Bus |
+| `mounts` | `list` | `(host source, sandbox path)` pairs, mounted read-only |
+| `extra_path` | `list` | Directories put first in `PATH` |
+| `exposed` | `list` | Sandbox ports to make reachable from the host |
+| `out_dir` | `Path` or `None` | The one writable folder, for sockets made inside. Set with `--expose` or `--gui` |
+| `gui_command` | `list` or `None` | The command that starts the Xpra server. Passed in `OC_GUI_COMMAND` |
+| `bin_dir` | `Path` or `None` | The browser wrappers, mounted at `/run/oc-bin` and first in `PATH` |
 
 #### `environment(settings)`
 
@@ -777,31 +848,51 @@ Copies data in one direction in blocks of up to 64 KiB, waiting when the receive
 
 `connect` is a function that opens the destination connection. Returns a handler for incoming connections that opens the destination and runs two `pipe` calls, one per direction. If the destination cannot be reached, the incoming connection is closed.
 
+#### Constants
+
+| Name | Value | Meaning |
+|---|---|---|
+| `SANDBOX_OUT` | `/run/oc-out` | The one writable folder in the sandbox. It holds sockets the sandbox makes |
+| `GUI_DISPLAY` | `:100` | The display of the Xpra server |
+| `GUI_COMMAND_VARIABLE` | `OC_GUI_COMMAND` | Holds the Xpra server command, as JSON |
+
+##### `out_socket(name)`
+
+The path `/run/oc-out/<name>.sock`, as seen from inside.
+
 #### Host side
 
-##### `start_host_bridge(socket_dir, ports)`
+##### `forward_into_sandbox(out_dir, name)`
 
-Creates `<socket_dir>/<port>.sock` (mode `0600`) for each port and forwards it to `127.0.0.1:<port>`. The work runs on an `asyncio` loop in a daemon thread, which ends with the program. The function returns once all sockets exist. Raises `RuntimeError` if that fails or takes more than 5 seconds.
+Returns a connection handler that forwards to a socket the sandbox made. The sandbox can swap that socket for a link to any socket you can reach, such as your session bus. A server reports the name it was bound to, so after connecting the handler checks that name is `/run/oc-out/<name>.sock` and sends nothing otherwise. Tested by replacing the sockets with links to a host socket: it was connected to, and received no data.
+
+##### `start_host_bridge(socket_dir, ports, forwards=(), out_dir=None)`
+
+Creates `<socket_dir>/<port>.sock` (mode `0600`) for each port and forwards it to `127.0.0.1:<port>`. `forwards` adds listeners that go into the sandbox: a list of `(listen, name)`, where `listen` is `("tcp", port)` on `127.0.0.1` or `("unix", path)` (mode `0600`), and `name` is a socket in `out_dir` handled by `forward_into_sandbox`. The work runs on an `asyncio` loop in a daemon thread, which ends with the program. The function returns once all sockets exist. Raises `RuntimeError` if that fails or takes more than 5 seconds.
 
 Linux limits a unix socket path to 107 characters, so a very long `XDG_RUNTIME_DIR` fails here.
 
 #### Sandbox side
 
-##### `serve_sandbox_side(socket_dir, listeners)`
+##### `serve_sandbox_side(socket_dir, listeners, exposed=())`
 
-`listeners` is a list of `(port, listening socket)`. Forwards each to the matching unix socket. Runs until the process is killed.
+`listeners` is a list of `(port, listening socket)`. Forwards each to the matching unix socket. For each port in `exposed` it also makes `/run/oc-out/expose-<port>.sock` (mode `0600`), which forwards to `127.0.0.1:<port>` inside. Runs until the process is killed.
 
-##### `sandbox_main(socket_dir, ports)`
+##### `start_gui(command)`
+
+Starts the Xpra server (`command`) in a child that ignores SIGINT, with `XPRA_SYSTEM_CONF_DIRS` pointing nowhere, so the distribution's default session program does not start. Waits up to 30 seconds for the display socket and for `/run/oc-out/xpra.sock`, waits one more second, then creates `/run/oc-out/gui-ready`, which tells the host to attach. Returns the display name, or `None` after printing a message that names `~/.xpra-server.log`.
+
+##### `sandbox_main(socket_dir, ports, exposed=())`
 
 1. Binds and listens on `127.0.0.1:<port>` for every port. Doing this first means the ports are ready before the shell starts.
 2. Forks.
 3. **Child:** ignores SIGINT, redirects input and output to `/dev/null`, and serves the bridge. It ends when the sandbox is torn down.
-4. **Parent:** closes its copies of the sockets, restores the default SIGPIPE and SIGXFSZ behaviour (Python ignores them, and the shell would inherit that), removes `LC_CTYPE` (Python may add it), and replaces itself with `/bin/bash`.
+4. **Parent:** if `OC_GUI_COMMAND` is set, removes it and calls `start_gui`, setting `DISPLAY` when it worked. Then closes its copies of the sockets, restores the default SIGPIPE and SIGXFSZ behaviour (Python ignores them, and the shell would inherit that), removes `LC_CTYPE` (Python may add it), and replaces itself with `/bin/bash`.
 
 ##### Script entry
 
 ```
-bridge.py SOCKET_DIR PORT [PORT ...]
+bridge.py SOCKET_DIR PORT [PORT ...] [--expose PORT [PORT ...]]
 ```
 
 ---
@@ -1020,6 +1111,88 @@ The addon. Any error during a check blocks the traffic.
 
 ---
 
+### 4.15 `ocsandbox/token_addon.py`
+
+A mitmproxy addon that protects the web UI with the token the launcher chose. The launcher imports it for the variable name, so it imports mitmproxy only inside `load`.
+
+| Name | Purpose |
+|---|---|
+| `ENV_VARIABLE` | `OC_WEB_TOKEN`, the variable holding the token |
+| `load(_loader)` | Sets mitmweb's `web_password` option, if this version has it |
+
+mitmweb logs a warning about a plaintext password, and its own "listening at" line then has no token. Use the `Web UI:` line printed by the launcher.
+
+---
+
+### 4.16 `ocsandbox/gui.py`
+
+The host side of `--gui`. See [GUI and Chrome](#gui-and-chrome).
+
+```
+app in the sandbox -> Xpra server (own display) -> unix socket in /run/oc-out
+    -> bridge on the host (checks the socket) -> a socket only you can reach
+    -> xpra attach on your desktop
+```
+
+#### Constants
+
+| Name | Meaning |
+|---|---|
+| `SOCKET_NAME` | `xpra`: the server's socket is `/run/oc-out/xpra.sock` |
+| `READY_FILE` | `gui-ready`: created by the sandbox when the display works |
+| `WRAPPER` | Path of `chrome_wrapper.sh` |
+| `WRAPPER_NAMES` | `google-chrome`, `google-chrome-stable`, `chromium`, `chromium-browser` |
+| `SERVER_OPTIONS` | Options for the server: no clipboard, file transfer, printing, audio, webcam, notifications or network listening; Xvfb as the display |
+| `CLIENT_OPTIONS` | The same limits for the client on your desktop |
+
+#### Functions
+
+| Name | Purpose |
+|---|---|
+| `check_gui_requirements()` | Needs `xpra`, `Xvfb` and a graphical session; raises `SandboxError` |
+| `supported(help_text, flag)` | Is the option in that Xpra's help text? |
+| `_help(*arguments)` | The text of `xpra <arguments> --help`, used to see which options exist |
+| `_options(options, help_text)` | `--flag=value` strings for the options in the list that the help text knows |
+| `server_command()` | The `xpra start` command. Options this version does not know are left out. Raises `SandboxError` if it cannot start a server |
+| `client_command(socket_path)` | The `xpra attach` command, filtered the same way |
+| `browser_folders(already_mounted)` | The folder of an installed browser that is outside `/usr` and so is not in the sandbox |
+| `write_wrappers(directory)` | Copies `chrome_wrapper.sh` under each name in `WRAPPER_NAMES` |
+
+#### class `Attach`
+
+Starts `xpra attach` on the host in a background thread, when the sandbox creates `gui-ready` (waiting up to 60 seconds), and writes its output to a log file. `start()` begins waiting and `close()` stops the client when the sandbox ends.
+
+---
+
+### 4.17 `ocsandbox/mounts.py`
+
+Checks `--ro-mount` and `--path` before anything is started.
+
+| Name | Purpose |
+|---|---|
+| `STANDARD_MOUNTS` | Folders the sandbox always gets: `/usr`, `/bin`, `/lib`, `/lib64`, `/etc` |
+| `FORBIDDEN_DESTINATIONS`, `FORBIDDEN_PREFIXES` | Places inside the sandbox that cannot be replaced: `/`, `/workspace`, `/home/sandbox`, and anything under `/proc`, `/dev` and `/run` |
+| `inside(path, folder)` | Is `path` the folder itself, or below it? |
+| `parse_mount(spec, data_root, user_home, runtime_dir)` | `SRC` or `SRC:DEST` to `(resolved source, destination)`. Refuses a missing source, a relative destination, a forbidden destination, the data folder or the runtime folder (or anything containing or inside them), and your home folder or a folder that contains it |
+| `parse_mounts(specs, ...)` | All specs, and refuses two mounts at one destination |
+| `parse_path(directory)` | A `--path` value, which must be absolute |
+
+---
+
+### 4.18 `ocsandbox/chrome_wrapper.sh`
+
+A shell script, copied as `google-chrome` and the other names into a folder mounted at `/run/oc-bin`, which is first in `PATH` with `--gui`. It finds the real browser (the next one in `PATH`) and starts it with:
+
+| Setting | Why |
+|---|---|
+| `--no-sandbox` | Chrome's own sandbox cannot start inside bubblewrap |
+| `--disable-gpu` | The sandbox has no GPU |
+| `--proxy-server=$http_proxy` | The same mitmproxy as the rest of the sandbox |
+| The proxy's CA | Added to `~/.pki/nssdb` with `certutil`. Without it, Chrome ignores certificate errors for that CA's public key fingerprint, using `openssl`. Without both, a warning is printed |
+| `--password-store=basic`, `--no-first-run`, `--no-default-browser-check` | Avoid keyring and first-run prompts |
+
+---
+
 ## 5. Security notes
 
 The sandbox limits what an agent can touch. The proxy **records** traffic; it does not filter it.
@@ -1042,13 +1215,17 @@ The sandbox limits what an agent can touch. The proxy **records** traffic; it do
 | Writable mounts | The project and sandbox home can be changed freely. Review changes before running them on the host |
 | Location of this tool | **Keep `oc-sandbox/` outside the project and sandbox home.** Otherwise the agent can edit code that later runs on your host |
 | Reach of the forward proxy | Without `--allow`, it will connect anywhere the host can, including your LAN, the internet and services on the host's `localhost`. Raw TCP through it is possible |
-| mitmweb UI | Without `--allow`, also reachable through the forward proxy. It is protected by its token on recent mitmproxy versions; older ones may not require one |
+| mitmweb UI | Without `--allow`, also reachable through the forward proxy. It is protected by its token on recent mitmproxy versions; older ones may not require one. The token replaces any `web_password` in `sandbox_data/mitmproxy/config.yaml`, and is passed in the environment, not on the command line |
 | Other local users | The proxy ports listen on `127.0.0.1` and can be used by other users of the same machine while it runs |
 | `/etc` | Readable inside the sandbox, subject to normal file permissions |
 | `--network` | The sandbox can connect directly to the internet and your LAN. This is recorded but **not blocked**, and encrypted traffic that bypasses the proxy is not decrypted |
 | `--allow` | Limits where traffic goes, not what is sent to listed servers |
 | Packet captures | Contain complete packets, including anything sent unencrypted. They grow with traffic and are never deleted automatically |
 | `--bluetooth` | Exposes the whole system D-Bus, not only BlueZ. The read-only mount does not restrict messages sent over it |
+| `--ro-mount` | Everything mounted is readable by the agent. Home folders, the data folder and the runtime folder are refused. Choose folders, not parents |
+| `--expose` | The host port is open to every user of the machine. A malicious program in the sandbox can serve a page that tries to use your browser, so use a separate browser profile for it if the program is not trusted |
+| `--gui` | The sandbox has its own display, not yours. Windows it opens can look like anything, including fake dialogs. The Xpra client on your desktop talks to a server the sandbox controls, so keep Xpra up to date. Clipboard and file transfer are switched off, so you cannot paste into or out of the sandbox |
+| Chrome in the sandbox | Runs with `--no-sandbox`, because its own sandbox cannot start inside bubblewrap. The sandbox around it is what protects you. Sign-ins you make in it stay in the sandbox home |
 | Your config | Keys and tokens in your opencode config are copied into the sandbox home, readable inside the sandbox, and stay there until the copy is replaced or removed |
 | Config folder | The sandbox can write to its config folder. The tool never follows symlinks there, and overwrites copied files on the next start. Backups may also contain keys |
 | Logs | Flow files hold prompts and secrets in readable form to anyone with access to your account |
@@ -1064,6 +1241,16 @@ The sandbox limits what an agent can touch. The proxy **records** traffic; it do
 | `XDG_RUNTIME_DIR is not set` | No login session, for example under `sudo` or cron | Run as your user in a normal session, or set it to a private directory |
 | `port 8085 is already in use` | An old proxy or another program | Stop it, or use `--port` |
 | `port 8081 is already in use` | Another program on the UI port | Use `--web-port` |
+| `--gui needs 'xpra' ...` | Xpra or Xvfb is not installed | Install the `xpra` and `xvfb` packages (and the X11 part of xpra, if your distribution splits it) |
+| `--gui needs a graphical session` | `DISPLAY` and `WAYLAND_DISPLAY` are not set | Run it from your desktop session |
+| `oc-sandbox: the display did not start, see ...` | The Xpra server inside failed | Read `sandbox_data/home/.xpra-server.log` |
+| `--gui` runs but no window appears | The client did not attach, or the program failed | Read `sandbox_data/logs/xpra-client-*.log`, or attach by hand with the command in the summary |
+| `google-chrome: not installed` or a link that leads nowhere | The browser is outside the mounted folders | Add `--ro-mount` for its install folder |
+| Chrome shows certificate errors | Neither `certutil` nor `openssl` is available inside | Install `libnss3-tools` on the host |
+| Chrome shows a blank page or fails to load | `--allow` blocks it, or a site is not listed | `grep BLOCKED` in the proxy log, then add rules |
+| `--ro-mount: '...' would expose ...` | The path contains or is inside a folder the sandbox must not see | Mount a narrower folder |
+| `--expose`: the program is not reachable | It listens on another port, or on `0.0.0.0` only | Check the summary for the host port, and that the program listens on `127.0.0.1` or all addresses in the sandbox |
+| A mounted program fails with `Read-only file system` | It writes inside its own folder | Give it a writable place for caches and output |
 | `mitmproxy exited. Log (...)` | mitmproxy could not start | Read the log lines shown |
 | `timed out waiting for port N` | Startup took more than 15 s | Check the log |
 | `CA certificate not found at ...` | Certificate missing from `sandbox_data/mitmproxy` | Check the log and the folder's permissions |
@@ -1109,7 +1296,7 @@ opencode debug config
 
 ### Mount another directory
 
-In `sandbox.py`, inside `bwrap_command`:
+For read-only access, use `--ro-mount SRC[:DEST]`. For anything else, in `sandbox.py`, inside `bwrap_command`:
 
 ```python
 command += ["--ro-bind", "/path/on/host", "/path/inside"]
@@ -1159,4 +1346,12 @@ Tested in a Linux container with mitmproxy 12.3.1 and opencode 1.19.6, against a
 
 - `--network` with pasta 2024-02-20 and 2025-05-03: the only file pasta opens in `sandbox_data` is the capture, write-only
 
-**Not tested:** `--network` with AppArmor enforcing (the test system has none), a real Strata server, `--bluetooth`, HTTPS upstreams and Python versions as old as 3.8.
+- the web UI URL: logging in with it over 30 starts, with and without `--allow`, and with a `web_password` in `config.yaml`
+
+- `--expose`: a server in the sandbox reached from the host, busy host port skipped
+- `--ro-mount` and `--path`: files readable, writes refused, and refusal of home, data folder, runtime folder, `/workspace`, `/proc`, missing paths and duplicates
+- `--gui` with Xpra 3.1.5: Chrome started in the sandbox with no network except the proxy, its window shown on a separate host display, an HTTPS page through the proxy with the CA trusted and recorded in the flows, the host display and its sockets unreachable from inside, and `--allow` applied to it
+- swapping the sandbox's sockets for links to a host socket: connected to, and no data sent
+- the default (no new option) `bwrap` command unchanged, and the earlier regression tests
+
+**Not tested:** newer Xpra versions (options that a version does not have are left out automatically), Wayland desktops, `--gui` with `--network`, running t3code itself (its start command could not be confirmed), `--network` with AppArmor enforcing (the test system has none), a real Strata server, `--bluetooth`, HTTPS upstreams and Python versions as old as 3.8.

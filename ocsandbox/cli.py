@@ -16,7 +16,10 @@ from .config import split_url, warn
 from .configsync import sync_config
 from .datadir import DataDir, resolve_project
 from .errors import SandboxError
-from .net import port_open
+from .gui import (READY_FILE, SOCKET_NAME, Attach, browser_folders,
+                  check_gui_requirements, server_command, write_wrappers)
+from .mounts import parse_mounts, parse_path
+from .net import find_free_port, port_open
 from .proxy import Proxy
 from .sandbox import (BLUETOOTH_SOCKET, HOST_OPENCODE, SandboxSettings,
                       bwrap_command)
@@ -54,6 +57,22 @@ def parse_args(argv=None):
                         help="extra opencode config, merged into the sandbox config")
     parser.add_argument("--bluetooth", action="store_true",
                         help="expose the system D-Bus so BlueZ works")
+    parser.add_argument("--ro-mount", action="append", default=[],
+                        metavar="SRC[:DEST]",
+                        help="make a host folder or file visible, read-only, inside "
+                             "the sandbox (at the same path unless DEST is given). "
+                             "Can be repeated")
+    parser.add_argument("--path", action="append", default=[], metavar="DIR",
+                        help="add DIR, a path inside the sandbox, to PATH. "
+                             "Can be repeated")
+    parser.add_argument("--expose", action="append", default=[], type=port_number,
+                        metavar="PORT",
+                        help="make a server listening on PORT inside the sandbox "
+                             "reachable from this machine, on 127.0.0.1. "
+                             "Can be repeated")
+    parser.add_argument("--gui", action="store_true",
+                        help="show the windows of programs run in the sandbox "
+                             "(such as google-chrome) on your desktop, using Xpra")
     return parser.parse_args(argv)
 
 
@@ -71,6 +90,10 @@ def check_requirements(args):
                            "cannot be filtered by URL")
     if args.network:
         check_capture_requirements()
+    if args.gui:
+        check_gui_requirements()
+    if len(set(args.expose)) != len(args.expose):
+        raise SandboxError("--expose: a port was given twice")
     if args.bluetooth and not Path(BLUETOOTH_SOCKET).is_socket():
         raise SandboxError(f"system D-Bus socket not found at {BLUETOOTH_SOCKET}")
 
@@ -122,7 +145,7 @@ def warn_about_blocked_providers(rules, reverse):
                  "and will be blocked")
 
 
-def print_summary(proxy, data, capture):
+def print_summary(proxy, data, capture, exposed=None, gui_socket=None):
     print(f"\nProxy:  {proxy.program} on 127.0.0.1:{proxy.port}")
     if proxy.web:
         print(f"Web UI: {proxy.web_url()}")
@@ -132,6 +155,12 @@ def print_summary(proxy, data, capture):
         print(f"Pcap:   {capture.pcap_file}")
     if proxy.allow_file:
         print(f"Allow:  only the URLs in {proxy.allow_file}")
+    for port, host_port in (exposed or {}).items():
+        print(f"Expose: http://127.0.0.1:{host_port} -> port {port} in the sandbox "
+              "(open to every user of this machine)")
+    if gui_socket:
+        print("GUI:    windows appear on your desktop. Reconnect with: "
+              f"xpra attach socket:{gui_socket}")
     print(flush=True)
 
 
@@ -142,6 +171,14 @@ def run(args):
     data = DataDir(project)
     data.create()
     allow_file, rules = resolve_allow_file(args, project, data)
+    mounts = parse_mounts(args.ro_mount, data.root, Path.home(),
+                          os.environ["XDG_RUNTIME_DIR"])
+    extra_path = [parse_path(directory) for directory in args.path]
+    if args.gui:
+        # The browser's own folder, if it is outside /usr
+        mounts += parse_mounts(
+            browser_folders([destination for _, destination in mounts]),
+            data.root, Path.home(), os.environ["XDG_RUNTIME_DIR"])
 
     with data.lock():
         # 1. Copy the opencode config into the sandbox home and edit its URLs
@@ -164,7 +201,26 @@ def run(args):
             with proxy.running():
                 socket_dir = Path(run_dir) / "sockets"
                 socket_dir.mkdir()
-                start_host_bridge(socket_dir, proxy.ports)
+                out_dir = gui_socket = bin_dir = None
+                forwards, exposed = [], {}
+                if args.expose or args.gui:
+                    # The one place the sandbox can write to, for its sockets
+                    out_dir = Path(run_dir) / "out"
+                    out_dir.mkdir()
+                taken = {*proxy.ports, args.web_port}
+                for port in args.expose:
+                    host_port = find_free_port(port, taken)
+                    taken.add(host_port)
+                    exposed[port] = host_port
+                    forwards.append((("tcp", host_port), f"expose-{port}"))
+                if args.gui:
+                    # You connect through a socket only you can reach
+                    gui_socket = Path(run_dir) / "gui" / f"{SOCKET_NAME}.sock"
+                    gui_socket.parent.mkdir()
+                    forwards.append((("unix", str(gui_socket)), SOCKET_NAME))
+                    bin_dir = Path(run_dir) / "bin"
+                    write_wrappers(bin_dir)
+                start_host_bridge(socket_dir, proxy.ports, forwards, out_dir)
                 capture = None
                 if args.network:
                     capture = Capture(pcap_file, write_resolv_conf(Path(run_dir)))
@@ -178,12 +234,30 @@ def run(args):
                     socket_dir=socket_dir,
                     capture=capture,
                     bluetooth=args.bluetooth,
+                    mounts=mounts,
+                    extra_path=extra_path,
+                    exposed=args.expose,
+                    out_dir=out_dir,
+                    gui_command=server_command() if args.gui else None,
+                    bin_dir=bin_dir,
                 ))
-                print_summary(proxy, data, capture)
+                print_summary(proxy, data, capture, exposed, gui_socket)
+                attach = None
+                if args.gui:
+                    attach = Attach(
+                        str(gui_socket), str(out_dir / READY_FILE),
+                        log_file.with_name(
+                            log_file.name.replace("proxy-", "xpra-client-")))
 
                 # 3. Launch the sandbox and wait for it
                 os.umask(user_umask)
-                code = subprocess.run(command).returncode
+                if attach:
+                    attach.start()
+                try:
+                    code = subprocess.run(command).returncode
+                finally:
+                    if attach:
+                        attach.close()
                 return code if code >= 0 else 128 - code
 
 

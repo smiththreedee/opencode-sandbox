@@ -1,11 +1,13 @@
 """Build the bwrap command line. Edit this file to change what is mounted."""
 
+import json
 import os
 import shutil
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
+from .bridge import GUI_COMMAND_VARIABLE, SANDBOX_OUT
 from .capture import RESOLV_CONF, Capture, pasta_command
 from .errors import SandboxError
 
@@ -18,6 +20,7 @@ SANDBOX_PATH = "/usr/local/bin:/usr/bin:/bin"
 SANDBOX_BRIDGE = "/run/oc-bridge.py"
 SANDBOX_SOCKETS = "/run/oc-proxy"
 SANDBOX_CA = "/run/oc-ca.pem"
+SANDBOX_BIN = "/run/oc-bin"      # google-chrome and chromium wrappers
 SANDBOX_OPENCODE_DIR = "/home/sandbox/.opencode/bin"
 SANDBOX_OPENCODE = f"{SANDBOX_OPENCODE_DIR}/opencode"
 
@@ -32,6 +35,12 @@ class SandboxSettings:
     socket_dir: Path           # unix sockets leading to the proxy
     capture: Optional[Capture] = None  # set for --network
     bluetooth: bool = False
+    mounts: list = field(default_factory=list)      # (host source, sandbox path)
+    extra_path: list = field(default_factory=list)  # added to PATH in the sandbox
+    exposed: list = field(default_factory=list)     # sandbox ports for the host
+    out_dir: Optional[Path] = None   # sockets made in the sandbox (needs a shared folder)
+    gui_command: Optional[list] = None  # starts the Xpra server (--gui)
+    bin_dir: Optional[Path] = None   # wrappers, for --gui
 
 
 def environment(settings):
@@ -40,7 +49,8 @@ def environment(settings):
     return {
         "HOME": "/home/sandbox",
         "USER": "sandbox",
-        "PATH": f"{SANDBOX_OPENCODE_DIR}:{SANDBOX_PATH}",
+        "PATH": ":".join([*([SANDBOX_BIN] if settings.gui_command else []),
+                          *settings.extra_path, SANDBOX_OPENCODE_DIR, SANDBOX_PATH]),
         "TERM": os.environ.get("TERM") or "xterm-256color",
         "XDG_RUNTIME_DIR": "/run/user/1000",
         "http_proxy": proxy_url,
@@ -86,6 +96,15 @@ def bwrap_command(settings):
         "--chdir", "/workspace",
     ]
 
+    # Read-only, and after the home folder so that they can go inside it
+    for source, destination in settings.mounts:
+        command += ["--ro-bind", str(source), destination]
+    if settings.out_dir:
+        command += ["--bind", str(settings.out_dir), SANDBOX_OUT]
+    if settings.gui_command:
+        command += ["--ro-bind", str(settings.bin_dir), SANDBOX_BIN]
+        env[GUI_COMMAND_VARIABLE] = json.dumps(settings.gui_command)
+
     if settings.bluetooth:
         command += ["--ro-bind", BLUETOOTH_SOCKET, BLUETOOTH_SOCKET]
         env["DBUS_SYSTEM_BUS_ADDRESS"] = f"unix:path={BLUETOOTH_SOCKET}"
@@ -99,6 +118,8 @@ def bwrap_command(settings):
     ]
     inner = [python, "-I", SANDBOX_BRIDGE, SANDBOX_SOCKETS,
              *map(str, settings.ports)]
+    if settings.exposed:
+        inner += ["--expose", *map(str, settings.exposed)]
 
     if settings.capture is None:
         command.append("--unshare-net")  # no network apart from the proxy
