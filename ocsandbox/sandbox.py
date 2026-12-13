@@ -16,7 +16,7 @@ BRIDGE_SCRIPT = Path(__file__).resolve().with_name("bridge.py")
 HOST_OPENCODE = Path.home() / ".opencode/bin/opencode"
 
 # Paths inside the sandbox
-SANDBOX_PATH = "/usr/local/bin:/usr/bin:/bin"
+SANDBOX_PATH = "/usr/local/bin:/usr/bin:/bin:/home/sandbox/.local/bin"
 SANDBOX_BRIDGE = "/run/oc-bridge.py"
 SANDBOX_SOCKETS = "/run/oc-proxy"
 SANDBOX_CA = "/run/oc-ca.pem"

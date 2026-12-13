@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import termios
 from pathlib import Path
 
 from .allowlist import load_rules, server_allowed
@@ -200,6 +201,7 @@ def run(args):
                 prefix="oc-sandbox.", dir=os.environ["XDG_RUNTIME_DIR"]) as run_dir:
             with proxy.running():
                 socket_dir = Path(run_dir) / "sockets"
+                print("Sockets are here: ", socket_dir)
                 socket_dir.mkdir()
                 out_dir = gui_socket = bin_dir = None
                 forwards, exposed = [], {}
@@ -253,9 +255,14 @@ def run(args):
                 os.umask(user_umask)
                 if attach:
                     attach.start()
+                # The sandbox puts your terminal in raw mode while it runs. It
+                # puts it back, but not if it is killed
+                saved_terminal = (termios.tcgetattr(0) if os.isatty(0) else None)
                 try:
                     code = subprocess.run(command).returncode
                 finally:
+                    if saved_terminal:
+                        termios.tcsetattr(0, termios.TCSANOW, saved_terminal)
                     if attach:
                         attach.close()
                 return code if code >= 0 else 128 - code

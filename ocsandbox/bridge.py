@@ -12,13 +12,19 @@ import the standard library.
 """
 
 import asyncio
+import fcntl
 import json
 import os
+import pty
+import select
 import signal
 import socket
+import struct
 import sys
+import termios
 import threading
 import time
+import tty
 
 # The one folder the sandbox may write to. It holds sockets made inside the sandbox.
 SANDBOX_OUT = "/run/oc-out"
@@ -187,8 +193,93 @@ def start_gui(command):
     return None
 
 
+def write_all(fd, data):
+    while data:
+        data = data[os.write(fd, data):]
+
+
+def copy_terminal_size(source, target):
+    """Give target the window size of source. Returns the size."""
+    size = fcntl.ioctl(source, termios.TIOCGWINSZ, struct.pack("HHHH", 0, 0, 0, 0))
+    fcntl.ioctl(target, termios.TIOCSWINSZ, size)
+    return size
+
+
+def relay(master, shell_pid):
+    """Copy between your terminal (stdin and stdout) and the shell's terminal.
+
+    Ends when the shell has exited. Returns its exit status.
+    """
+    reading = True
+    size = None
+    status = None
+    while True:
+        if status is None:
+            done, exit_status = os.waitpid(shell_pid, os.WNOHANG)
+            if done:
+                status = exit_status
+        watched = [master, *([0] if reading else [])]
+        ready = select.select(watched, [], [], 0.0 if status is not None else 0.3)[0]
+        # The kernel tells a program when its terminal is resized, but not
+        # this one: it is in another session. So look every so often.
+        new_size = fcntl.ioctl(1, termios.TIOCGWINSZ, b"\0" * 8)
+        if new_size != size:
+            size = new_size
+            fcntl.ioctl(master, termios.TIOCSWINSZ, size)
+        try:
+            if master in ready:
+                data = os.read(master, 65536)
+                if data:
+                    write_all(1, data)
+                    continue
+            if 0 in ready:
+                data = os.read(0, 65536)
+                if data:
+                    write_all(master, data)
+                else:
+                    reading = False  # your terminal closed
+        except OSError:
+            time.sleep(0.05)  # the shell closed its terminal
+        if status is not None:
+            return status
+
+
+def run_shell():
+    """Run bash on a terminal of its own, and wait for it.
+
+    The sandbox has no controlling terminal (bwrap --new-session), so that
+    nothing inside can type into yours with TIOCSTI. But then /dev/tty does
+    not exist, and installers, ssh and sudo ask their questions there. So
+    bash gets a new terminal, and this process copies between it and yours.
+    """
+    if not (os.isatty(0) and os.isatty(1)):
+        os.execv("/bin/bash", ["/bin/bash"])
+    master, slave = pty.openpty()
+    copy_terminal_size(1, slave)
+    pid = os.fork()
+    if pid == 0:
+        os.close(master)
+        os.setsid()
+        fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+        for fd in (0, 1, 2):
+            os.dup2(slave, fd)
+        if slave > 2:
+            os.close(slave)
+        os.execv("/bin/bash", ["/bin/bash"])
+    os.close(slave)
+    saved = termios.tcgetattr(0)
+    tty.setraw(0)
+    try:
+        status = relay(master, pid)
+    finally:
+        termios.tcsetattr(0, termios.TCSAFLUSH, saved)
+    # Ends this process, which is the sandbox's first, and so the sandbox
+    os._exit(os.WEXITSTATUS(status) if os.WIFEXITED(status)
+             else 128 + os.WTERMSIG(status))
+
+
 def sandbox_main(socket_dir, ports, exposed=()):
-    """Start the bridge in a child process, then become a bash shell."""
+    """Start the bridge in a child process, then run a bash shell."""
     # Listen before forking, so the ports are ready when the shell starts
     listeners = []
     for port in ports:
@@ -220,7 +311,7 @@ def sandbox_main(socket_dir, ports, exposed=()):
     signal.signal(signal.SIGPIPE, signal.SIG_DFL)
     signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
     os.environ.pop("LC_CTYPE", None)  # added by Python's C locale coercion
-    os.execv("/bin/bash", ["/bin/bash"])
+    run_shell()
 
 
 if __name__ == "__main__":
