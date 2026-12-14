@@ -4,9 +4,9 @@ Runs [opencode](https://opencode.ai) in a bubblewrap sandbox. All its traffic go
 
 ## Requirements
 
-Linux with `bwrap` and `mitmproxy` (`mitmweb`, `mitmdump`), Python 3.8+, opencode at `~/.opencode/bin/opencode`. `--gui` also needs `xpra` and `Xvfb`, and a graphical session. `--network` also needs `pasta` (package `passt`), access to `/dev/net/tun`, and a non-root user.
+Linux with `bwrap`, mitmproxy with `mitmweb` and `mitmdump`, Python 3.8 or newer, and opencode at `~/.opencode/bin/opencode`. `--gui` also needs `xpra` and `Xvfb`, and a graphical session. `--network` also needs `pasta` from the package `passt`, access to `/dev/net/tun`, and a non-root user.
 
-Keep this tool outside the project, so the agent cannot edit it.
+Keep oc-sandbox outside the project, so the agent cannot edit it.
 
 ## Usage
 
@@ -16,17 +16,19 @@ Keep this tool outside the project, so the agent cannot edit it.
 
 | Option | Meaning |
 |---|---|
-| `--web` | Proxy with the mitmweb UI (default). Open the `Web UI:` URL it prints |
-| `--no-ui` | Proxy without UI: log and flow file only |
+| `--web` | Proxy with the mitmweb UI, which is the default. Open the `Web UI:` URL that it prints |
+| `--no-ui` | Proxy without a UI. It writes only the log and the flow file |
 | `--network` | Give the sandbox direct network access, with every packet saved to a pcap |
 | `--allow FILE` | Only allow the URLs listed in FILE. Not with `--network` |
-| `--port N`, `--web-port N` | Proxy and UI ports (8085, 8081) |
+| `--port N`, `--web-port N` | Proxy port and UI port. The defaults are 8085 and 8081 |
 | `--config FILE` | Extra opencode config, merged into the sandbox config |
 | `--bluetooth` | Give access to the system D-Bus |
-| `--ro-mount SRC[:DEST]` | Show a host folder inside, read-only (repeatable) |
-| `--path DIR` | Add DIR (inside the sandbox) to `PATH` (repeatable) |
-| `--expose PORT` | Reach a server on PORT inside the sandbox at `127.0.0.1` on the host (repeatable) |
-| `--gui` | Show the windows of programs run inside (such as `google-chrome`) on your desktop, using Xpra |
+| `--ro-mount SRC[:DEST]` | Show a host folder inside the sandbox, read-only. Repeatable |
+| `--agents` | Show your `~/.agents` folder inside the sandbox as `~/.agents`, read-only |
+| `--path DIR` | Add DIR, a path inside the sandbox, to `PATH`. Repeatable |
+| `--expose PORT` | Reach an HTTP server on PORT inside the sandbox at `127.0.0.1` on the host. Requests are recorded. Repeatable |
+| `--expose-raw PORT` | Like `--expose`, but not recorded and not limited to HTTP. Repeatable |
+| `--gui` | Show the windows of programs run inside the sandbox, such as `google-chrome`, on your desktop through Xpra |
 
 Examples:
 
@@ -46,9 +48,15 @@ Mount the program read-only, expose its port, and start it yourself in the sandb
     ~/work/environment_data/my_project
 ```
 
-- `--expose`: open the `Expose:` address it prints in your browser.
+- `--expose`: open the `Expose:` address it prints in your browser. Your requests appear in the flow file and the web UI. The program sees `Host: 127.0.0.1:<host port>`, so use `127.0.0.1` and not `localhost`. Only HTTP and WebSocket work.
+- `--expose-raw`: use it instead for other protocols. The traffic is not recorded.
+- `--allow` does not check connections that arrive on an exposed port, because they come from you. The sandbox cannot reach those ports.
 - `--gui`: type `google-chrome` in the sandbox shell and its window appears on your desktop. It has its own profile and uses the proxy, so its traffic is recorded and obeys `--allow`.
 - A read-only program that writes into its own folder will fail. Give it a writable place for caches.
+
+## Installing things
+
+Programs you install in the sandbox shell, such as `curl -fsSL https://vite.plus | bash`, go to `sandbox_data/home`, not your own home. With `--allow`, list the hosts the installer needs.
 
 ## Allow list
 
@@ -66,10 +74,10 @@ pypi.org
 
 Everything is saved in `sandbox_data/`, next to the project:
 
-- `flows/` – recorded traffic (`.mitm`)
-- `logs/` – proxy logs; blocked requests show as `BLOCKED`
-- `captures/` – packet captures (`--network`)
-- `home/` – the sandbox's home, including its opencode config
+- `flows/` holds the recorded traffic as `.mitm` files.
+- `logs/` holds the proxy logs. Blocked requests appear as `BLOCKED`.
+- `captures/` holds the packet captures from `--network`.
+- `home/` is the sandbox's home, including its opencode config.
 
 Your opencode config is copied into the sandbox with its URLs pointed at the proxy. Your real config is not changed.
 

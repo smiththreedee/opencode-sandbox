@@ -30,6 +30,7 @@ import tty
 SANDBOX_OUT = "/run/oc-out"
 GUI_DISPLAY = ":100"
 GUI_COMMAND_VARIABLE = "OC_GUI_COMMAND"
+START_COMMAND_VARIABLE = "OC_START_COMMAND"  # --start: runs instead of the shell
 
 
 async def pipe(reader, writer):
@@ -278,6 +279,31 @@ def run_shell():
              else 128 + os.WTERMSIG(status))
 
 
+def run_command(command):
+    """Run a command with bash, without a terminal, and end with its status.
+
+    Used by --start, for a program that runs unattended, such as a server
+    that something else on the host controls. Its input is empty. Its output
+    goes to the launcher's output. The sandbox ends when the command ends.
+    """
+    pid = os.fork()
+    if pid == 0:
+        devnull = os.open(os.devnull, os.O_RDONLY)
+        os.dup2(devnull, 0)
+        os.execv("/bin/bash", ["/bin/bash", "-c", command])
+    # Pass a stop request on, so that the program can shut down cleanly
+    for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(number, lambda n, _frame: os.kill(pid, n))
+    while True:
+        try:
+            _, status = os.waitpid(pid, 0)
+            break
+        except InterruptedError:
+            continue
+    os._exit(os.WEXITSTATUS(status) if os.WIFEXITED(status)
+             else 128 + os.WTERMSIG(status))
+
+
 def sandbox_main(socket_dir, ports, exposed=()):
     """Start the bridge in a child process, then run a bash shell."""
     # Listen before forking, so the ports are ready when the shell starts
@@ -311,6 +337,9 @@ def sandbox_main(socket_dir, ports, exposed=()):
     signal.signal(signal.SIGPIPE, signal.SIG_DFL)
     signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
     os.environ.pop("LC_CTYPE", None)  # added by Python's C locale coercion
+    start_command = os.environ.pop(START_COMMAND_VARIABLE, None)
+    if start_command:
+        run_command(start_command)
     run_shell()
 
 

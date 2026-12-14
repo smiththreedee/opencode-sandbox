@@ -20,7 +20,7 @@ from .errors import SandboxError
 from .gui import (READY_FILE, SOCKET_NAME, Attach, browser_folders,
                   check_gui_requirements, server_command, write_wrappers)
 from .mounts import parse_mounts, parse_path
-from .net import find_free_port, port_open
+from .net import find_free_port, port_open, unused_port
 from .proxy import Proxy
 from .sandbox import (BLUETOOTH_SOCKET, HOST_OPENCODE, SandboxSettings,
                       bwrap_command)
@@ -63,6 +63,14 @@ def parse_args(argv=None):
                         help="make a host folder or file visible, read-only, inside "
                              "the sandbox (at the same path unless DEST is given). "
                              "Can be repeated")
+    parser.add_argument("--start", metavar="COMMAND",
+                        help="run COMMAND in the sandbox instead of a shell, for a "
+                             "program that something else controls, for example "
+                             "'t3 serve --port 3773' with --expose 3773. The "
+                             "sandbox ends when COMMAND ends")
+    parser.add_argument("--agents", action="store_true",
+                        help="make your ~/.agents folder visible, read-only, as "
+                             "~/.agents inside the sandbox")
     parser.add_argument("--path", action="append", default=[], metavar="DIR",
                         help="add DIR, a path inside the sandbox, to PATH. "
                              "Can be repeated")
@@ -71,6 +79,10 @@ def parse_args(argv=None):
                         help="make a server listening on PORT inside the sandbox "
                              "reachable from this machine, on 127.0.0.1. "
                              "Can be repeated")
+    parser.add_argument("--expose-raw", action="append", default=[], type=port_number,
+                        metavar="PORT",
+                        help="like --expose, but not recorded, and not limited to "
+                             "HTTP. For other protocols. Can be repeated")
     parser.add_argument("--gui", action="store_true",
                         help="show the windows of programs run in the sandbox "
                              "(such as google-chrome) on your desktop, using Xpra")
@@ -93,7 +105,8 @@ def check_requirements(args):
         check_capture_requirements()
     if args.gui:
         check_gui_requirements()
-    if len(set(args.expose)) != len(args.expose):
+    ports = [*args.expose, *args.expose_raw]
+    if len(set(ports)) != len(ports):
         raise SandboxError("--expose: a port was given twice")
     if args.bluetooth and not Path(BLUETOOTH_SOCKET).is_socket():
         raise SandboxError(f"system D-Bus socket not found at {BLUETOOTH_SOCKET}")
@@ -146,7 +159,7 @@ def warn_about_blocked_providers(rules, reverse):
                  "and will be blocked")
 
 
-def print_summary(proxy, data, capture, exposed=None, gui_socket=None):
+def print_summary(proxy, data, capture, exposed=None, gui_socket=None, raw=()):
     print(f"\nProxy:  {proxy.program} on 127.0.0.1:{proxy.port}")
     if proxy.web:
         print(f"Web UI: {proxy.web_url()}")
@@ -157,8 +170,9 @@ def print_summary(proxy, data, capture, exposed=None, gui_socket=None):
     if proxy.allow_file:
         print(f"Allow:  only the URLs in {proxy.allow_file}")
     for port, host_port in (exposed or {}).items():
+        kind = "not recorded" if port in raw else "recorded"
         print(f"Expose: http://127.0.0.1:{host_port} -> port {port} in the sandbox "
-              "(open to every user of this machine)")
+              f"({kind}, open to every user of this machine)")
     if gui_socket:
         print("GUI:    windows appear on your desktop. Reconnect with: "
               f"xpra attach socket:{gui_socket}")
@@ -174,6 +188,13 @@ def run(args):
     allow_file, rules = resolve_allow_file(args, project, data)
     mounts = parse_mounts(args.ro_mount, data.root, Path.home(),
                           os.environ["XDG_RUNTIME_DIR"])
+    if args.agents:
+        agents = Path.home() / ".agents"
+        if not agents.is_dir():
+            raise SandboxError(f"--agents: '{agents}' is not a folder")
+        # Shadows a .agents folder in the sandbox home while it runs
+        mounts += parse_mounts([f"{agents}:/home/sandbox/.agents"], data.root,
+                               Path.home(), os.environ["XDG_RUNTIME_DIR"])
     extra_path = [parse_path(directory) for directory in args.path]
     if args.gui:
         # The browser's own folder, if it is outside /usr
@@ -193,28 +214,35 @@ def run(args):
 
         user_umask = os.umask(0o077)  # keeps logs, flows and sockets private
         log_file, flow_file, pcap_file = data.new_run_files()
+
+        # Exposed ports. The recorded ones go through mitmproxy, to an
+        # internal port of the bridge. The raw ones go straight to the bridge
+        taken = {args.port, args.web_port, *reverse.values()}
+        exposed, inbound = {}, {}
+        for port in [*args.expose, *args.expose_raw]:
+            host_port = find_free_port(port, taken)
+            taken.add(host_port)
+            exposed[port] = host_port
+            if port in args.expose:
+                inbound[host_port] = unused_port()
         proxy = Proxy(args.ui == "web", args.port, args.web_port, reverse,
-                      data.mitmproxy, log_file, flow_file, allow_file)
+                      data.mitmproxy, log_file, flow_file, allow_file, inbound)
 
         # 2. Start mitmproxy, and the bridge if the network is isolated
         with tempfile.TemporaryDirectory(
                 prefix="oc-sandbox.", dir=os.environ["XDG_RUNTIME_DIR"]) as run_dir:
             with proxy.running():
                 socket_dir = Path(run_dir) / "sockets"
-                print("Sockets are here: ", socket_dir)
                 socket_dir.mkdir()
                 out_dir = gui_socket = bin_dir = None
-                forwards, exposed = [], {}
-                if args.expose or args.gui:
+                forwards = []
+                if args.expose or args.expose_raw or args.gui:
                     # The one place the sandbox can write to, for its sockets
                     out_dir = Path(run_dir) / "out"
                     out_dir.mkdir()
-                taken = {*proxy.ports, args.web_port}
-                for port in args.expose:
-                    host_port = find_free_port(port, taken)
-                    taken.add(host_port)
-                    exposed[port] = host_port
-                    forwards.append((("tcp", host_port), f"expose-{port}"))
+                for port, host_port in exposed.items():
+                    listen = inbound.get(host_port, host_port)
+                    forwards.append((("tcp", listen), f"expose-{port}"))
                 if args.gui:
                     # You connect through a socket only you can reach
                     gui_socket = Path(run_dir) / "gui" / f"{SOCKET_NAME}.sock"
@@ -238,12 +266,13 @@ def run(args):
                     bluetooth=args.bluetooth,
                     mounts=mounts,
                     extra_path=extra_path,
-                    exposed=args.expose,
+                    exposed=[*args.expose, *args.expose_raw],
                     out_dir=out_dir,
                     gui_command=server_command() if args.gui else None,
+                    start_command=args.start,
                     bin_dir=bin_dir,
                 ))
-                print_summary(proxy, data, capture, exposed, gui_socket)
+                print_summary(proxy, data, capture, exposed, gui_socket, args.expose_raw)
                 attach = None
                 if args.gui:
                     attach = Attach(

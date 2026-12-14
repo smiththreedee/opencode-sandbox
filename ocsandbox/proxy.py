@@ -9,7 +9,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from .allowlist import BLOCKED_HEADER, ENV_VARIABLE
+from .allowlist import BLOCKED_HEADER, ENV_VARIABLE, INBOUND_VARIABLE
 from .errors import SandboxError
 from .net import port_open
 from .token_addon import ENV_VARIABLE as TOKEN_VARIABLE
@@ -17,12 +17,18 @@ from .token_addon import ENV_VARIABLE as TOKEN_VARIABLE
 STREAM_ADDON = Path(__file__).resolve().with_name("stream_addon.py")
 ALLOW_ADDON = Path(__file__).resolve().with_name("allowlist.py")
 TOKEN_ADDON = Path(__file__).resolve().with_name("token_addon.py")
+INBOUND_ADDON = Path(__file__).resolve().with_name("inbound_addon.py")
 
 
 class Proxy:
     def __init__(self, web, port, web_port, reverse, confdir, log_file, flow_file,
-                 allow_file=None):
-        """reverse is {upstream origin: local port}."""
+                 allow_file=None, inbound=None):
+        """reverse is {upstream origin: local port}.
+
+        inbound is {port you connect to: internal port of the bridge}, for
+        --expose. Those connections are recorded like everything else.
+        """
+        self.inbound = inbound or {}
         self.allow_file = allow_file
         self.confdir = confdir
         self.web = web
@@ -48,6 +54,11 @@ class Proxy:
         command = [self.program, "--mode", f"regular@127.0.0.1:{self.port}"]
         for origin, port in self.reverse.items():
             command += ["--mode", f"reverse:{origin}@127.0.0.1:{port}"]
+        for port, internal in self.inbound.items():
+            command += ["--mode",
+                        f"reverse:http://127.0.0.1:{internal}@127.0.0.1:{port}"]
+        if self.inbound:
+            command += ["-s", str(INBOUND_ADDON)]
         command += [
             "--set", f"confdir={self.confdir}",
             "-s", str(STREAM_ADDON),
@@ -90,6 +101,9 @@ class Proxy:
         env.pop(ENV_VARIABLE, None)
         if self.allow_file:
             env[ENV_VARIABLE] = str(self.allow_file)
+        env.pop(INBOUND_VARIABLE, None)
+        if self.inbound:
+            env[INBOUND_VARIABLE] = ",".join(map(str, self.inbound))
         env.pop(TOKEN_VARIABLE, None)
         if self.web:
             env[TOKEN_VARIABLE] = self.web_token
@@ -123,7 +137,8 @@ class Proxy:
             raise SandboxError(f"{reason}. Log ({self.log_file}):\n{tail}")
 
         deadline = time.monotonic() + timeout
-        for port in self.ports + ([self.web_port] if self.web else []):
+        for port in [*self.ports, *self.inbound,
+                     *([self.web_port] if self.web else [])]:
             while not port_open(port):
                 if process.poll() is not None:
                     fail("mitmproxy exited")

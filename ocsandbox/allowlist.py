@@ -18,6 +18,7 @@ from typing import NamedTuple, Optional
 from urllib.parse import unquote, urlsplit
 
 ENV_VARIABLE = "OC_ALLOWLIST"     # tells the addon where the list is
+INBOUND_VARIABLE = "OC_INBOUND"   # the exposed ports, separated by commas
 BLOCKED_HEADER = "x-oc-blocked"   # marks the replies made by this addon
 DEFAULT_PORTS = {"http": 80, "https": 443}
 
@@ -118,8 +119,19 @@ def host_header_matches(value, host, port):
 # --- mitmproxy addon -------------------------------------------------------
 
 class AllowList:
-    def __init__(self, path):
+    def __init__(self, path, inbound=()):
         self.rules = load_rules(path)
+        # Ports of --expose. The list limits where the sandbox goes, and
+        # these are connections from you to it. The sandbox cannot connect to
+        # them: it has no route to those ports, and through the forward proxy
+        # the connection arrives on the proxy's own port.
+        self.inbound = set(inbound)
+
+    def _is_inbound(self, client):
+        try:
+            return client.sockname[1] in self.inbound
+        except Exception:
+            return False
 
     def http_connect(self, flow):
         """A client asks for a tunnel (used for https)."""
@@ -132,6 +144,8 @@ class AllowList:
 
     def requestheaders(self, flow):
         """Every request, before anything is sent to the server."""
+        if self._is_inbound(flow.client_conn):
+            return
         try:
             request = flow.request
             hosts = request.headers.get_all("host")
@@ -148,6 +162,8 @@ class AllowList:
 
     def server_connect(self, data):
         """Last line of defence: no connection to an unlisted server."""
+        if self._is_inbound(data.client):
+            return
         try:
             allowed = server_allowed(self.rules, *data.server.address[:2])
         except Exception:
@@ -166,4 +182,7 @@ class AllowList:
 
 
 # Empty when the launcher imports this file
-addons = [AllowList(os.environ[ENV_VARIABLE])] if ENV_VARIABLE in os.environ else []
+_inbound = [int(p) for p in os.environ.get(INBOUND_VARIABLE, "").split(",") if p]
+addons = []
+if ENV_VARIABLE in os.environ:
+    addons = [AllowList(os.environ[ENV_VARIABLE], _inbound)]
