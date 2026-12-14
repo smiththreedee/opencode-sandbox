@@ -107,6 +107,9 @@ def bwrap_command(settings):
         command += ["--ro-bind", str(source), destination]
     if settings.out_dir:
         command += ["--bind", str(settings.out_dir), SANDBOX_OUT]
+    if settings.gui_command:
+        # Xvfb cannot make it when it does not run as root
+        command += ["--perms", "1777", "--dir", "/tmp/.X11-unix"]
     if settings.start_command:
         env[START_COMMAND_VARIABLE] = settings.start_command
     if settings.gui_command:

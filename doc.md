@@ -939,7 +939,21 @@ Linux limits a unix socket path to 107 characters, so an `XDG_RUNTIME_DIR` that 
 
 ##### `start_gui(command)`
 
-Starts the Xpra server `command` in a child that ignores SIGINT. `XPRA_SYSTEM_CONF_DIRS` points nowhere, so the distribution's default session program does not start. It waits up to 30 seconds for the display socket and for `/run/oc-out/xpra.sock`, waits one more second, then creates `/run/oc-out/gui-ready`, which tells the host to attach. It returns the display name, or `None` after it prints a message that names `~/.xpra-server.log`.
+Empties `~/.xpra-server.log`, then calls `run_gui_server` with `command`. If the server does not become ready, it calls `run_gui_server` again with `without_glx(command)`. Both tries append to the log. It returns the display name, or `None` after it prints a message that names the log.
+
+The second try exists because Xvfb loads the host's OpenGL libraries. The NVIDIA ones crash Xvfb when the sandbox has no GPU device. The first try sets `__EGL_VENDOR_LIBRARY_FILENAMES` to the Mesa vendor file `/usr/share/glvnd/egl_vendor.d/50_mesa.json` when it exists, which keeps the NVIDIA library from loading. The second try starts Xvfb without its GLX extension, so no OpenGL library is loaded at all. Programs then draw in software.
+
+##### `run_gui_server(command, log_path)`
+
+Starts the Xpra server `command` once, in a child that ignores SIGINT and writes to `log_path`. `XPRA_SYSTEM_CONF_DIRS` points nowhere, so the distribution's default session program does not start. It waits up to 30 seconds for the display socket `/tmp/.X11-unix/X100` and for `/run/oc-out/xpra.sock`, waits one more second, then creates `/run/oc-out/gui-ready`, which tells the host to attach. It returns `True` when that happened, and `False` when the server ended or the time ran out. The sandbox makes `/tmp/.X11-unix` with `--dir` when `--gui` is set, because Xvfb cannot make it as a normal user.
+
+##### `without_glx(command)`
+
+Returns the Xpra command with ` -extension GLX` added to the `--xvfb=` argument.
+
+##### `run_command(command)`
+
+Used by `--start`. Runs `command` with `bash -c`, with `/dev/null` as input and without a terminal. It passes SIGTERM, SIGINT and SIGHUP on to the command, waits for it, and ends the process with the command's exit status, or 128 plus the signal number. That ends the sandbox.
 
 ##### `write_all(fd, data)`
 
@@ -964,7 +978,7 @@ If standard input and output are not a terminal, for example a pipe, it replaces
 1. Binds and listens on `127.0.0.1:<port>` for every port. Doing this first means the ports are ready before the shell starts.
 2. Forks.
 3. The child ignores SIGINT, redirects input and output to `/dev/null`, and serves the bridge. It ends when the sandbox is torn down.
-4. The parent removes `OC_GUI_COMMAND` if it is set, calls `start_gui` and sets `DISPLAY` when that worked. Then it closes its copies of the sockets, restores the default SIGPIPE and SIGXFSZ behaviour, which Python ignores and the shell would inherit, removes `LC_CTYPE`, which Python can add, and calls `run_shell`.
+4. The parent removes `OC_GUI_COMMAND` if it is set, calls `start_gui` and sets `DISPLAY` when that worked. Then it closes its copies of the sockets, restores the default SIGPIPE and SIGXFSZ behaviour, which Python ignores and the shell would inherit, and removes `LC_CTYPE`, which Python can add. If `OC_START_COMMAND` is set, it calls `run_command` with it. Otherwise it calls `run_shell`.
 
 ##### Script entry
 
@@ -1348,7 +1362,7 @@ The sandbox limits what an agent can touch. The proxy records traffic. It does n
 | The terminal looks wrong after the sandbox was killed | A forced kill skips the restore | Run `reset`. A normal exit, Ctrl-C and SIGTERM restore it |
 | `--gui needs 'xpra' ...` | Xpra or Xvfb is not installed | Install the `xpra` and `xvfb` packages. If your distribution splits `xpra`, install its X11 part too |
 | `--gui needs a graphical session` | `DISPLAY` and `WAYLAND_DISPLAY` are not set | Run it from your desktop session |
-| `oc-sandbox: the display did not start, see ...` | The Xpra server inside failed | Read `sandbox_data/home/.xpra-server.log` |
+| `oc-sandbox: the display did not start, see ...` | The Xpra server inside failed twice, with and without Xvfb's GLX extension | Read `sandbox_data/home/.xpra-server.log`. It has the output of both tries |
 | `--gui` runs but no window appears | The client did not attach, or the program failed | Read `sandbox_data/logs/xpra-client-*.log`, or attach by hand with the command in the summary |
 | `google-chrome: not installed` or a link that leads nowhere | The browser is outside the mounted folders | Add `--ro-mount` for its install folder |
 | Chrome shows certificate errors | Neither `certutil` nor `openssl` is available inside | Install `libnss3-tools` on the host |

@@ -157,20 +157,46 @@ def serve_sandbox_side(socket_dir, listeners, exposed=()):
     asyncio.run(serve())
 
 
+MESA_EGL = "/usr/share/glvnd/egl_vendor.d/50_mesa.json"
+
+
+def without_glx(command):
+    """The same Xpra command, with Xvfb started without its GLX extension."""
+    return [argument + " -extension GLX" if argument.startswith("--xvfb=")
+            else argument for argument in command]
+
+
 def start_gui(command):
     """Start the Xpra server and wait for its display and socket.
+
+    Xvfb loads the host's OpenGL libraries, and the NVIDIA ones crash when
+    there is no GPU device in the sandbox. So the first try uses only Mesa
+    and the second one has no GLX in Xvfb at all.
 
     Returns the display name, or None if it did not start.
     """
     log_path = os.path.join(os.environ["HOME"], ".xpra-server.log")
+    open(log_path, "w").close()  # both tries write to it, and it starts empty
+    for attempt in (command, without_glx(command)):
+        if run_gui_server(attempt, log_path):
+            return GUI_DISPLAY
+    print(f"oc-sandbox: the display did not start, see {log_path}", file=sys.stderr)
+    return None
+
+
+def run_gui_server(command, log_path):
+    """Start the server once. Is the display ready?"""
     pid = os.fork()
     if pid == 0:
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         # The distribution's defaults start a session program, which fails
         # here and shows an error window
         os.environ["XPRA_SYSTEM_CONF_DIRS"] = "/nonexistent"
+        if os.path.exists(MESA_EGL):
+            os.environ["__EGL_VENDOR_LIBRARY_FILENAMES"] = MESA_EGL
         try:
-            log = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            # Appended, so that the log of the first try is kept
+            log = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             devnull = os.open(os.devnull, os.O_RDONLY)
             os.dup2(devnull, 0)
             os.dup2(log, 1)
@@ -188,10 +214,9 @@ def start_gui(command):
             time.sleep(1)  # the socket is made before the server is ready
             # Tells the host it can attach
             open(os.path.join(SANDBOX_OUT, "gui-ready"), "w").close()
-            return GUI_DISPLAY
+            return True
         time.sleep(0.2)
-    print(f"oc-sandbox: the display did not start, see {log_path}", file=sys.stderr)
-    return None
+    return False
 
 
 def write_all(fd, data):
