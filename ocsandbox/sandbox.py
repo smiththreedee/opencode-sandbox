@@ -14,9 +14,10 @@ from .errors import SandboxError
 BLUETOOTH_SOCKET = "/run/dbus/system_bus_socket"
 BRIDGE_SCRIPT = Path(__file__).resolve().with_name("bridge.py")
 HOST_OPENCODE = Path.home() / ".opencode/bin/opencode"
+HOST_T3 = Path.home() / ".t3"
 
 # Paths inside the sandbox
-SANDBOX_PATH = "/usr/local/bin:/usr/bin:/bin"
+SANDBOX_PATH = "/usr/local/bin:/usr/bin:/bin:~/.local/bin"
 SANDBOX_BRIDGE = "/run/oc-bridge.py"
 SANDBOX_SOCKETS = "/run/oc-proxy"
 SANDBOX_CA = "/run/oc-ca.pem"
@@ -96,6 +97,7 @@ def bwrap_command(settings):
         "--bind", str(settings.home), "/home/sandbox",
         # Must come after the home mount. Resolved in case it is a symlink.
         "--ro-bind", str(HOST_OPENCODE.resolve()), SANDBOX_OPENCODE,
+        "--ro-bind", str(HOST_T3.resolve()), HOST_T3,
         "--bind", str(settings.project), "/workspace",
         "--perms", "0700", "--tmpfs", "/run/user/1000",
         "--ro-bind", str(settings.ca_cert), SANDBOX_CA,

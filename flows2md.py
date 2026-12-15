@@ -3,6 +3,7 @@
 
     python3 flows2md.py flows                 # writes flows.md (+ flows_assets/ for images)
     python3 flows2md.py flows -o report.md --headers --max-lines 200
+    python3 flows2md.py flows --link-over 4000   # link anything over 4,000 bytes (0 = never)
 
 Needs only the Python 3.9+ standard library; mitmproxy does not have to be installed.
 """
@@ -23,6 +24,9 @@ from pathlib import Path
 FFFD = b"\xef\xbf\xbd"  # UTF-8 "replacement character": sign of a dump re-saved as text
 SECRET_HEADERS = {"authorization", "proxy-authorization", "cookie", "set-cookie",
                   "x-api-key", "api-key"}
+LINK = "📄 "  # prefix of the line that stands in for content saved to its own file
+EXTENSIONS = {"json": "json", "markdown": "md", "diff": "diff", "bash": "sh",
+              "javascript": "js", "openscad": "scad"}
 
 
 # --------------------------------------------------------------------------- dump parsing
@@ -202,14 +206,34 @@ class Renderer:
         self.args = args
         self.assets = assets_dir
         self.images = {}
+        self.files = {}
         self.out = []
 
     def add(self, *lines):
         for line in lines:
             self.out.extend((line, ""))
 
-    def fence(self, content, lang="text", wrap=False):
+    def is_big(self, data):
+        return bool(self.args.link_over) and len(data) > self.args.link_over
+
+    def save(self, content, lang):
+        """Write `content` to its own file (once per distinct content); return a link line."""
+        blob = content.encode("utf-8", "replace")
+        ext = EXTENSIONS.get(lang, "txt")
+        key = (hashlib.sha256(blob).hexdigest()[:12], ext)
+        if key not in self.files:
+            name = f"file-{len(self.files) + 1:03d}-{key[0]}.{ext}"
+            self.assets.mkdir(parents=True, exist_ok=True)
+            (self.assets / name).write_bytes(blob)
+            self.files[key] = name
+        lines = content.rstrip("\n").count("\n") + 1
+        rel = f"{self.assets.name}/{self.files[key]}".replace(" ", "%20")
+        return f"{LINK}[{self.files[key]}]({rel}) · {len(blob):,} bytes · {lines:,} lines"
+
+    def fence(self, content, lang="text", wrap=False, inline=False):
         content = str(content).replace("\r\n", "\n").rstrip("\n")
+        if not inline and self.is_big(content.encode("utf-8", "replace")):
+            return self.save(content, lang)
         lines = content.split("\n")
         if wrap and self.args.width:
             lines = [w for line in lines for w in (textwrap.wrap(
@@ -231,7 +255,9 @@ class Renderer:
         if collapse is None:
             collapse = n > self.args.collapse or len(content) > self.args.collapse * 120
         fenced = self.fence(content, lang, wrap)
-        if collapse:
+        if fenced.startswith(LINK):
+            self.add(f"**{esc(title)}** {fenced}" if title else fenced)
+        elif collapse:
             self.details(f"{title} ({len(content):,} chars, {n:,} lines)", fenced)
         else:
             if title:
@@ -239,6 +265,9 @@ class Renderer:
             self.add(fenced)
 
     def details(self, summary, inner, opened=False):
+        if inner.startswith(LINK) and "\n" not in inner:  # nothing to fold
+            self.add(f"**{esc(summary)}** {inner}")
+            return
         summary = summary.replace("&", "&amp;").replace("<", "&lt;")
         self.add(f"<details{' open' if opened else ''}><summary>{summary}</summary>",
                  inner, "</details>")
@@ -257,6 +286,8 @@ class Renderer:
             self.images[digest] = name
         name = self.images[digest]
         rel = f"{self.assets.name}/{name}".replace(" ", "%20")
+        if self.is_big(blob):
+            return f"{LINK}[{name}]({rel}) · {mime} · {len(blob):,} bytes"
         return f"![{name}]({rel})\n\n`{name}` · {mime} · {len(blob):,} bytes"
 
     def value(self, title, value, hint="", collapse=None):
@@ -462,10 +493,13 @@ def render_llm(r, item, history):
             fn = t.get("function", t)
             parts.append("\n\n".join((
                 f"**`{fn.get('name')}`**",
-                r.fence(fn.get("description", ""), wrap=True),
+                r.fence(fn.get("description", ""), wrap=True, inline=True),
                 r.fence(json.dumps(fn.get("parameters", {}), indent=2,
-                                   ensure_ascii=False), "json"))))
-        r.details(f"Tool definitions ({len(tools)})", "\n\n".join(parts))
+                                   ensure_ascii=False), "json", inline=True))))
+        defs = "\n\n".join(parts)
+        if r.is_big(defs.encode("utf-8", "replace")):
+            defs = r.save(defs, "markdown")
+        r.details(f"Tool definitions ({len(tools)})", defs)
 
     call_names = {c.get("id"): c.get("function", {}).get("name")
                   for m in messages for c in m.get("tool_calls") or []}
@@ -667,6 +701,9 @@ def main():
                     help="fold blocks longer than this many lines (default 40)")
     ap.add_argument("--max-lines", type=int, default=0,
                     help="cut blocks after this many lines, 0 = never (default)")
+    ap.add_argument("--link-over", type=int, default=10_000, metavar="BYTES",
+                    help="save blocks and images bigger than this to separate files and "
+                         "only link them, 0 = never (default 10000)")
     args = ap.parse_args()
 
     out_path = args.output or args.dump.with_name(args.dump.name + ".md")
@@ -776,6 +813,8 @@ def main():
     print(f"Wrote {out_path} ({len(items)} flows)")
     if r.images:
         print(f"Wrote {len(r.images)} images to {r.assets}/")
+    if r.files:
+        print(f"Wrote {len(r.files)} large blocks to {r.assets}/")
     for w in warnings:
         print("Warning:", w, file=sys.stderr)
 
